@@ -1,0 +1,39 @@
+# Pilot configuration (research.md section 6.2, FINAL_PLAN.md sections 3.2 and 8.2).
+schema_version: "1.0.0"
+name: pilot
+protocol_version: "1.0.0"
+master_seed: 20261203
+environment: id
+training:
+  batch_size: 16
+  train_lengths: [256, 512]
+  max_optimizer_steps: 128
+  seg_len: 128
+  seeds: [11, 23]
+  val_eval_steps: [32, 64, 96, 128]
+  lr: 3.0e-3
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+evaluation:
+  validation_episodes: 32
+  validation_length: 512
+  split: pilot_eval
+  episodes: 24
+  horizons: [512, 4096, 16384]
+  ood_split_prefix: pilot_ood
+  ood_environments: [long_bursts, high_drift, low_drift, sparse_visitation, capacity_pressure, skewed_visitation]
+  ood_episodes: 24
+  ood_horizons: [4096, 16384]
+  orthogonal_environment: id_orthogonal
+  orthogonal_episodes: 24
+  orthogonal_horizons: [512, 4096, 16384]
+  diagnostic_split: diagnostic_pilot
+  diagnostic_environment: id
+  paired_prefix_cases: 128
+  targeted_cases: 128
+  idle_gap_cases: 64
+budget:
+  gpu_hours_cap: 3.0
+  cpu_core_hours_cap: 6.0

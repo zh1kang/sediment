@@ -1,0 +1,114 @@
+# Streaming environment registry (FINAL_PLAN.md section 4.3).
+# duration_min/duration_max: temporary duration D ~ Uniform{duration_min..duration_max}.
+# visitation: "uniform" or "zipf_<exponent>" (p(rank) proportional to rank^-exponent,
+# ranks randomly permuted per episode).
+schema_version: "1.0.0"
+environments:
+  smoke:
+    K: 8
+    V: 8
+    d_k: 16
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [64, 128]
+  id:
+    K: 32
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [512, 1024, 4096, 16384]
+  id_orthogonal:
+    K: 32
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: orthogonal_qr
+    eval_horizons: [512, 4096, 16384]
+  long_bursts:
+    K: 32
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 4
+    duration_max: 16
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [4096, 16384]
+  high_drift:
+    K: 32
+    V: 16
+    d_k: 64
+    p_perm: 0.10
+    p_temp: 0.20
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [4096, 16384]
+  low_drift:
+    K: 32
+    V: 16
+    d_k: 64
+    p_perm: 0.01
+    p_temp: 0.04
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [4096, 16384]
+  sparse_visitation:
+    K: 64
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [4096, 16384]
+  capacity_pressure:
+    K: 128
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [4096, 16384]
+  skewed_visitation:
+    K: 32
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: zipf_1.2
+    key_mode: random_unit
+    eval_horizons: [4096, 16384]

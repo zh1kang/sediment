@@ -1,0 +1,11 @@
+artifacts/
+*.egg-info/
+*.egg-info
+slurm-*.out
+slurm-*.err
+__pycache__/
+.pytest_cache/
+.venv/
+build/
+dist/
+.DS_Store

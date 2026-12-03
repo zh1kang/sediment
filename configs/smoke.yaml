@@ -1,0 +1,41 @@
+# Smoke configuration (research.md section 6.2): CPU-only plumbing check.
+# master_seed is chosen so every smoke validation, evaluation, and training episode
+# contains at least one QUERY_CURRENT and one QUERY_STABLE (verified by tests).
+schema_version: "1.0.0"
+name: smoke
+protocol_version: "1.0.0"
+master_seed: 20261203
+environment: smoke
+training:
+  batch_size: 4
+  train_lengths: [64]
+  max_optimizer_steps: 4
+  seg_len: 64
+  seeds: [11]
+  val_eval_steps: [4]
+  lr: 3.0e-3
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+evaluation:
+  validation_episodes: 4
+  validation_length: 64
+  split: pilot_eval
+  episodes: 4
+  horizons: [64, 128]
+  ood_split_prefix: pilot_ood
+  ood_environments: []
+  ood_episodes: 0
+  ood_horizons: []
+  orthogonal_environment: null
+  orthogonal_episodes: 0
+  orthogonal_horizons: []
+  diagnostic_split: diagnostic_dev
+  diagnostic_environment: smoke
+  paired_prefix_cases: 2
+  targeted_cases: 2
+  idle_gap_cases: 2
+budget:
+  gpu_hours_cap: 0.25
+  cpu_core_hours_cap: 0.5
