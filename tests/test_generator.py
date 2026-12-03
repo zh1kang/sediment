@@ -754,24 +754,27 @@ def test_idle_gap_suite(id_env):
         s, k, v0 = case.spec, case.designated_key, case.v0
         full = case.episodes[8192]
         md = full.metadata
-        assert v0 != md["v_initial"]
+        assert v0 == md["v_initial"]
         gs = case.gap_start
+        all_pre = slice(0, gs)
         pre = slice(2 * K, gs)
+        k_obs_all = np.flatnonzero((full.kind[all_pre] == OBS) & (full.key_id[all_pre] == k))
         k_obs = np.flatnonzero((full.kind[pre] == OBS) & (full.key_id[pre] == k)) + 2 * K
-        writes = k_obs[full.value[k_obs] == v0]
-        assert writes.size == s.write_count  # exact stable write count (A1)
-        assert full.private["transition"][writes[0]] == T_PERMANENT
-        assert np.all(full.private["transition"][writes[1:]] == T_NORMAL)
-        assert np.all(np.diff(writes) == 5)
-        assert writes[0] == 2 * K
+        writes_all = k_obs_all[full.value[k_obs_all] == v0]
+        writes_post = k_obs[full.value[k_obs] == v0]
+        assert writes_all.size == s.write_count  # exact total stable write count (2 warm-up + W-2)
+        assert writes_post.size == s.write_count - 2
+        assert np.all(full.private["transition"][writes_post] == T_NORMAL)
+        assert np.all(np.diff(writes_post) == 5)
+        assert writes_post[0] == 2 * K + 4
         if s.pre_gap_override:
             temps = k_obs[full.value[k_obs] != v0]
             assert temps.size == 4 and np.all(full.value[temps] == md["v_temp"]) and md["v_temp"] != v0
             assert list(full.private["transition"][temps]) == [T_TEMP_START] + [T_TEMP_CONTINUE] * 3
             assert temps[-1] == gs - 1
-            assert np.all(np.diff(np.concatenate([[writes[-1]], temps])) == 5)
+            assert np.all(np.diff(np.concatenate([[writes_post[-1]], temps])) == 5)
         else:
-            assert k_obs.size == s.write_count and writes[-1] == gs - 1
+            assert k_obs.size == s.write_count - 2 and writes_post[-1] == gs - 1
         assert not np.any(full.kind[:gs] != OBS)
         for G, ep in case.episodes.items():
             assert ep.length == gs + G + 1

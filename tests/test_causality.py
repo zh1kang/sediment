@@ -1,13 +1,15 @@
-"""Generator and collator causality tests (Phase 1).
+"""Generator, collator, and model causality tests.
 
 Queries never change latent state; neural inputs carry no key identities, targets,
 timestamps, or private metadata; paired-prefix branches have bit-identical public
-inputs strictly before divergence while their private stable targets differ.
+inputs strictly before divergence while their private stable targets differ. Every
+online model's predictions, states, and gates depend only on its public view.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 
 import numpy as np
 import pytest
@@ -24,6 +26,8 @@ from sediment.data.events import (
 )
 from sediment.data.generator import generate_episode, start_episode
 from sediment.data.schedules import PAIRED_PREFIX_M, generate_paired_prefix_suite
+from sediment.models import ONLINE_METHODS, select_view
+from sediment.models.memory import EventStep
 from sediment.rng import EpisodeStreams
 
 OBS = int(EventKind.OBSERVE)
@@ -242,3 +246,114 @@ def test_paired_prefix_public_identity_before_divergence(id_env, m):
         # Branch-specific private labels exist before divergence yet public inputs match.
         transition = col.private.transition
         assert not torch.equal(transition[0, :div], transition[1, :div])
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: model causality (A3)
+# ---------------------------------------------------------------------------
+
+QUERY_KINDS = (int(EventKind.QUERY_CURRENT), int(EventKind.QUERY_STABLE))
+ROW_INDEPENDENT = tuple(m for m in ONLINE_METHODS if m != "sediment_shuffle_evidence")
+
+
+def _run_model(model, col, state=None, diagnostics="full"):
+    with torch.no_grad():
+        return model(select_view(col, model.method_id), state, diagnostics=diagnostics)
+
+
+def _diag_equal(a: dict, b: dict) -> bool:
+    return a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+
+@pytest.mark.parametrize("method", ONLINE_METHODS)
+def test_private_label_mutation_cannot_change_model_outputs(id_env, model_factory, method):
+    """Predictions, recurrent states and gate diagnostics depend on public inputs only."""
+    eps = [_gen(id_env, 600, i) for i in range(2)]
+    a = collate_episodes(eps)
+    b = collate_episodes([_mutate_private(ep, 10 + i) for i, ep in enumerate(eps)])
+    assert not torch.equal(a.private.target, b.private.target)
+    la, sa, da = _run_model(model_factory(method, id_env), a)
+    lb, sb, db = _run_model(model_factory(method, id_env), b)
+    assert torch.equal(la, lb)
+    assert sa.equal(sb)
+    assert _diag_equal(da, db)
+
+
+@pytest.mark.parametrize("method", ONLINE_METHODS)
+@pytest.mark.parametrize("m", (1, 4))
+def test_paired_prefix_models_identical_before_divergence(id_env, model_factory, method, m):
+    """Branches share public events before divergence, so predictions, gates and
+    states are bit-identical up to the divergence event although stable targets differ."""
+    cases = generate_paired_prefix_suite(id_env, master_seed=SEED, split="diagnostic_pilot", num_cases=2, m_values=(m,))
+    for case in cases:
+        col = collate_episodes([case.permanent, case.temporary])
+        div = case.divergence_event_index
+        logits, _, diag = _run_model(model_factory(method, id_env), col)
+        assert torch.equal(logits[0, :div], logits[1, :div])
+        for key, value in diag.items():
+            assert torch.equal(value[0, :div], value[1, :div]), key
+        _, state, _ = _run_model(model_factory(method, id_env), col.window(0, div))
+        for name, t in state.recurrent().items():
+            assert torch.equal(t[0], t[1]), name
+        probes = [t for t in case.probe_event_indices if t < div]
+        assert torch.all(col.private.target[0, probes] != col.private.target[1, probes])
+        # After divergence the public streams differ and so may the models.
+        assert not torch.equal(col.public_neural.value[0, div:], col.public_neural.value[1, div:])
+
+
+@pytest.mark.parametrize("method", ONLINE_METHODS)
+def test_no_hidden_state_leaks_across_episodes(id_env, model_factory, method):
+    """A model object carries no state between independent evaluations, and a stream's
+    outputs do not depend on the other streams in its batch."""
+    ep_a, ep_b, ep_c = (_gen(id_env, 500, i) for i in (20, 21, 22))
+    model = model_factory(method, id_env)
+    fresh_b = _run_model(model_factory(method, id_env), collate_episodes([ep_b]))
+    _run_model(model, collate_episodes([ep_a]))
+    reused_b = _run_model(model, collate_episodes([ep_b]))
+    assert torch.equal(fresh_b[0], reused_b[0])
+    assert fresh_b[1].equal(reused_b[1])
+    if method in ROW_INDEPENDENT:
+        with_a = _run_model(model_factory(method, id_env), collate_episodes([ep_a, ep_b]))
+        with_c = _run_model(model_factory(method, id_env), collate_episodes([ep_c, ep_b]))
+        assert torch.allclose(with_a[0][1], with_c[0][1], atol=1e-6, rtol=0)
+
+
+def _checksum(model) -> str:
+    h = hashlib.sha256()
+    for name, t in sorted(model.state_dict().items()):
+        h.update(name.encode())
+        h.update(t.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
+@pytest.mark.parametrize("method", ONLINE_METHODS)
+def test_parameter_checksum_invariant_during_eval(id_env, model_factory, method):
+    model = model_factory(method, id_env).eval()
+    before = _checksum(model)
+    col = collate_episodes([_gen(id_env, 1024, i) for i in range(2)])
+    _run_model(model, col)
+    assert _checksum(model) == before
+    assert all(p.grad is None for p in model.parameters())
+
+
+@pytest.mark.parametrize("method", ONLINE_METHODS)
+def test_non_observe_events_never_mutate_state_stepwise(id_env, model_factory, method):
+    """Step through a natural stream: every query (and padding) event leaves the
+    recurrent state bit-for-bit unchanged, and query logits come from the old state."""
+    ep = _gen(id_env, 260, 30)
+    col = collate_episodes([ep, _gen(id_env, 200, 31)])  # second row ends in padding
+    view = select_view(col, method)
+    model = model_factory(method, id_env)
+    state = model.initial_state(2)
+    non_obs = 0
+    with torch.no_grad():
+        for t in range(view.length):
+            event = EventStep.at(view, t)
+            _, nxt, _ = model.step(event, state)
+            for b in range(2):
+                if int(event.kind[b]) != OBS:
+                    non_obs += 1
+                    for name, x in nxt.recurrent().items():
+                        assert torch.equal(x[b], state.recurrent()[name][b]), (t, b, name)
+            state = nxt
+    assert non_obs > 100

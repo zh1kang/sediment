@@ -353,11 +353,13 @@ def idle_gap_episode(
     split: str,
     probe_gaps: Sequence[int],
 ) -> EpisodeData:
-    """Warm-up; ``W`` observations of ``(k*, v0)`` (the first a permanent change away
-    from the initial value) separated by 4 distractors; for the override arm, 4
-    un-reverted temporary observations each preceded by 4 distractors; then a
-    distractor-only gap of ``max(probe_gaps)`` events with ``QUERY_STABLE(k*)`` emitted
-    when the gap reaches each length in ``probe_gaps``.
+    """Warm-up (2 observations of ``(k*, v0)``); ``W - 2`` additional normal
+    observations of ``(k*, v0)`` (where ``v0`` is the key's initial stable value,
+    giving ``W`` total stable observations with no permanent-change ambiguity) each
+    preceded by 4 distractors; for the override arm, 4 un-reverted temporary
+    observations each preceded by 4 distractors; then a distractor-only gap of
+    ``max(probe_gaps)`` events with ``QUERY_STABLE(k*)`` emitted when the gap reaches
+    each length in ``probe_gaps``.
 
     ``probe_gaps=(G,)`` gives the standalone gap-``G`` episode. Because queries never
     change latent state or consume generator randomness, a multi-probe episode has the
@@ -365,20 +367,17 @@ def idle_gap_episode(
     gaps = tuple(sorted(set(int(g) for g in probe_gaps)))
     if not gaps or gaps[0] < 0:
         raise ValueError("probe_gaps must be non-empty and non-negative")
-    if spec.write_count < 1:
-        raise ValueError("write_count must be >= 1")
+    if spec.write_count < 2:
+        raise ValueError("write_count must be >= 2 (includes the 2 warm-up observations)")
     env_k = dataclasses.replace(env, key_mode=spec.key_mode)
     streams = EpisodeStreams(master_seed, split, env.name, spec.episode_index)
     sim, codebook, codebook_wide, design, design_rng, key_rng = _begin(env_k, streams)
     k = design.designated_key
-    v0 = design.v_new  # != initial stable value of k*
+    v0 = design.v_old  # initial stable value of k* (already observed twice in warm-up)
     v_temp = sample_other_value(design_rng, env.V, v0)
-    for j in range(1, spec.write_count + 1):
-        if j == 1:
-            sim.observe_permanent(k, v0)
-        else:
-            _distract(sim, key_rng, k, IDLE_GAP_SPACING)
-            sim.observe_normal(k)
+    for _ in range(spec.write_count - 2):
+        _distract(sim, key_rng, k, IDLE_GAP_SPACING)
+        sim.observe_normal(k)
     if spec.pre_gap_override:
         for j in range(1, IDLE_GAP_OVERRIDE_OBS + 1):
             _distract(sim, key_rng, k, IDLE_GAP_SPACING)
