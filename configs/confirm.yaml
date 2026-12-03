@@ -36,6 +36,8 @@ evaluation:
   paired_prefix_cases: 128
   targeted_cases: 128
   idle_gap_cases: 64
+  idle_gap_lengths: [0, 32, 128, 512, 2048, 8192]
+  tradeoff_grid: true
 budget:
   gpu_hours_cap: 12.0
   cpu_core_hours_cap: 48.0

@@ -20,9 +20,23 @@ import torch
 from torch import Tensor, nn
 
 from sediment.models.delta import delta_write, read
-from sediment.models.evidence import R_DEFAULT, agreement_feature, max_feature, residual_feature
+from sediment.models.evidence import (
+    R_DEFAULT,
+    agreement_feature,
+    max_feature,
+    residual_feature,
+)
 from sediment.models.gates import FINAL_WEIGHT_STD, GATE_HIDDEN, logit
-from sediment.models.memory import OBSERVE, QUERY_CURRENT, QUERY_STABLE, TAU, EventStep, OnlineMemory, query_logits, safe_one_hot
+from sediment.models.memory import (
+    OBSERVE,
+    QUERY_CURRENT,
+    QUERY_STABLE,
+    TAU,
+    EventStep,
+    OnlineMemory,
+    query_logits,
+    safe_one_hot,
+)
 from sediment.models.state import MemoryState
 
 GATED_DELTA_INITIAL_ALPHA = 0.99

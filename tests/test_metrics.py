@@ -20,6 +20,7 @@ from sediment.evaluate import (
     evaluate_targeted_suite,
 )
 from sediment.metrics import (
+    CONDITIONAL_STRATA,
     GATE_CLASSES,
     EpisodeQueries,
     RecordContext,
@@ -241,6 +242,11 @@ def test_ordinary_stable_versus_recent_permanent_and_bins():
     assert [den(f"post_permanent_all/{b}") for b in ("1", "2", "3-4", "5-8", "9-16", "17+")] == [1, 1, 2, 1, 1, 2]
     assert [den(f"post_reversion/{b}") for b in ("0", "1", "2", "3-4", "5+")] == [1, 1, 1, 2, 2]
     assert [den(f"global_event_age/{b}") for b in ("0-15", "16-63", "64-255", "256+")] == [3, 2, 2, 2]
+    # The report reads the strata by the published name list; it must match the emitted strata.
+    emitted = list(dict.fromkeys(r["stratum"] for r in strata))
+    assert emitted == [name for name, _ in CONDITIONAL_STRATA]
+    with_wrong_old = {r["stratum"] for r in strata if r["metric_name"] == "wrong_old_value_rate"}
+    assert with_wrong_old == {name for name, wrong_old in CONDITIONAL_STRATA if wrong_old}
 
 
 def test_post_permanent_clean_and_wrong_old_value():
@@ -469,6 +475,34 @@ def test_hypothesis_decisions():
     assert evaluate_h2(good, slow, expected_seeds=(11, 23))["status"] == "not_supported"
 
 
+def test_hypothesis_incomplete_when_a_paired_seed_is_missing_or_partial():
+    seeds = (11, 23, 41)
+    a = np.full((3, 10), 0.6)
+    b = np.full((3, 10), 0.5)
+    full = paired_bootstrap(EpisodeMatrix.from_values(a, seeds=seeds), EpisodeMatrix.from_values(b, seeds=seeds), n_boot=200)
+    assert full.pairing == "seed_matched" and full.valid_episodes_per_seed == {"11": 10, "23": 10, "41": 10}
+    assert evaluate_h1(full, expected_seeds=seeds)["status"] == "supported"
+
+    b_missing = b.copy()
+    b_missing[2] = np.nan  # the comparator has no record for seed 41
+    r = paired_bootstrap(EpisodeMatrix.from_values(a, seeds=seeds), EpisodeMatrix.from_values(b_missing, seeds=seeds), n_boot=200)
+    v = evaluate_h1(r, expected_seeds=seeds)
+    assert v["status"] == "incomplete" and v["missing_seeds"] == [41]
+
+    a_partial = a.copy()
+    a_partial[1, 1:] = np.nan  # seed 23 has 1 of 10 episodes
+    r = paired_bootstrap(EpisodeMatrix.from_values(a_partial, seeds=seeds), EpisodeMatrix.from_values(b, seeds=seeds), n_boot=200)
+    assert r.valid_episodes_per_seed["23"] == 1 and r.coverage == 1.0
+    assert evaluate_h1(r, expected_seeds=seeds)["missing_seeds"] == [23]
+    assert evaluate_h3(r, expected_seeds=seeds)["status"] == "incomplete"
+
+    # An episode without a relevant query is invalid for every seed: not a missing seed.
+    a_gap, b_gap = a.copy(), b.copy()
+    a_gap[:, 0] = b_gap[:, 0] = np.nan
+    r = paired_bootstrap(EpisodeMatrix.from_values(a_gap, seeds=seeds), EpisodeMatrix.from_values(b_gap, seeds=seeds), n_boot=200)
+    assert evaluate_h1(r, expected_seeds=seeds)["missing_seeds"] == []
+
+
 # ---------------------------------------------------------------------------
 # Evaluation engine: prefix equivalence (M16) and suites
 # ---------------------------------------------------------------------------
@@ -552,9 +586,15 @@ def test_targeted_suite_records(id_env, eval_ctx, model_factory):
     assert summary["delay_pooled"]["restricted_mean_delay"] == 2.0
     assert summary["h2_temporary_retention"] is None  # dc = 32 cells absent
     assert set(summary["delay_by_distractor_count"]) == {"0", "8"}
-    ret = [r for r in res.stratum_records if r["metric_name"] == "temporary_retention"]
-    assert all(r["probe_count"] == r["burst_length"] == r["denominator"] for r in ret)
+    ret = [r for r in res.stratum_records if r["metric_name"] == "temporary_retention" and r["episode_id"] != "pooled"]
+    assert len(ret) == 10 and all(r["probe_count"] == r["burst_length"] == r["denominator"] for r in ret)
     assert not any(r["metric_name"] == "stable_nll" for r in res.stratum_records)  # N/A for the table
+    recovery = [r for r in res.stratum_records if r["metric_name"] == "recovery_accuracy"]
+    assert len(recovery) == 10 and all(r["denominator"] == 32 - int(r["stratum"].split("/")[1][1:]) for r in recovery)
+    compact = evaluate_targeted_suite(model_factory("table_threshold", id_env), cases, ctx=eval_ctx, method_id="table_threshold",
+                                      config_id="table_threshold__h=2", seed=None, per_case=False)
+    assert all(r["episode_id"] == "pooled" and r["stratum"].startswith("targeted_summary") for r in compact.stratum_records)
+    assert compact.summary["targeted"] == summary
 
 
 def test_paired_prefix_suite_records(id_env, eval_ctx, model_factory):

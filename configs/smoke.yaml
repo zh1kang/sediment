@@ -36,6 +36,9 @@ evaluation:
   paired_prefix_cases: 2
   targeted_cases: 2
   idle_gap_cases: 2
+  # Shorter gaps than the default (0, 32, ..., 8192) keep the plumbing check fast.
+  idle_gap_lengths: [0, 32, 128]
+  tradeoff_grid: false
 budget:
   gpu_hours_cap: 0.25
   cpu_core_hours_cap: 0.5

@@ -35,7 +35,13 @@ import torch
 
 from sediment import SCHEMA_VERSION
 from sediment.config import EnvironmentConfig, canonical_json, sha256_hex
-from sediment.data.events import CollatedEpisodes, EpisodeData, EventKind, TransitionKind, collate_episodes
+from sediment.data.events import (
+    CollatedEpisodes,
+    EpisodeData,
+    EventKind,
+    TransitionKind,
+    collate_episodes,
+)
 from sediment.data.generator import public_stream_hash
 from sediment.data.schedules import (
     IDLE_GAP_LENGTHS,
@@ -45,14 +51,21 @@ from sediment.data.schedules import (
     idle_gap_episode,
     idle_gap_specs,
 )
-from sediment.io import append_jsonl_atomic, read_json, write_json_atomic, write_json_immutable
+from sediment.io import (
+    append_jsonl_atomic,
+    read_json,
+    write_json_atomic,
+    write_json_immutable,
+)
 from sediment.metrics import (
     DELAY_CONFIRM_PROBES,
     DELAY_WINDOW,
     H2_BURSTS,
     H2_DISTRACTOR_COUNTS,
+    OUT_OF_RANGE_BURST,
     POOLED_EPISODE_ID,
     QUERY_CURRENT,
+    QUERY_METRICS,
     QUERY_STABLE,
     SLOW_STATE_CHECKPOINTS,
     EpisodeQueries,
@@ -76,7 +89,12 @@ from sediment.metrics import (
     temp_start_vs_permanent_gate_gap,
     temporary_retention,
 )
-from sediment.models import MODEL_ROSTER, PRINCIPAL_BASELINE_FAMILIES, make_intervention, select_view
+from sediment.models import (
+    MODEL_ROSTER,
+    PRINCIPAL_BASELINE_FAMILIES,
+    make_intervention,
+    select_view,
+)
 from sediment.models.baselines import ChanceReference, OracleBaseline
 from sediment.models.bayes import CausalBayesianFilter
 from sediment.models.memory import DualBankMemory, OnlineMemory
@@ -381,6 +399,9 @@ def _natural_pass(
     with_horizon_drop: bool,
     gate_diagnostics: bool,
     max_chunk: int,
+    detail_horizons: Sequence[int] | None,
+    window_metrics: Sequence[str],
+    strata_metrics: Sequence[str],
 ) -> EvalResult:
     T = episodes[0].length
     if any(ep.length != T for ep in episodes) or max(horizons) != T:
@@ -388,10 +409,11 @@ def _natural_pass(
     collated = collate_episodes(episodes)
     K = episodes[0].num_keys
     bank_model = isinstance(model, OnlineMemory) and MODEL_ROSTER[method_id].family in ("dual_bank", "single_bank")
-    checkpoints = [c for c in SLOW_STATE_CHECKPOINTS if 2 * K <= c <= T] if bank_model else []
+    detail = tuple(horizons) if detail_horizons is None else tuple(h for h in horizons if h in detail_horizons)
+    checkpoints = [c for c in SLOW_STATE_CHECKPOINTS if 2 * K <= c <= T] if bank_model and detail else []
     out = run_online(
         model, collated, method_id=method_id, device=ctx.device, boundaries=horizons, checkpoints=checkpoints,
-        collect_gates=gate_diagnostics, max_chunk=max_chunk,
+        collect_gates=gate_diagnostics and bool(detail), max_chunk=max_chunk,
     )
     V = _num_values(model)
     result = EvalResult()
@@ -405,7 +427,10 @@ def _natural_pass(
             ep, hashes[T], logits=None if out.query_logits is None else out.query_logits[b],
             probabilistic=_probabilistic(method_id), num_values=V, previous_stable=previous_stable_values(ep),
         )
-        ep_recs, st_recs = natural_episode_records(rctx, q, horizons=horizons, quarter_horizon=quarter_horizon, stream_hashes=hashes)
+        ep_recs, st_recs = natural_episode_records(
+            rctx, q, horizons=horizons, quarter_horizon=quarter_horizon, stream_hashes=hashes, strata_horizons=detail,
+            window_metrics=window_metrics, strata_metrics=strata_metrics,
+        )
         result.episode_records += ep_recs
         result.stratum_records += st_recs
         if with_horizon_drop and len(horizons) > 1:
@@ -425,7 +450,7 @@ def _natural_pass(
             observe = out.observe[b]
             result.gate_records += gate_episode_records(
                 rctx, episode_id=ep.episode_id, stream_hashes=hashes, gate=out.gate[b], observe=observe,
-                classes=classes, horizons=horizons,
+                classes=classes, horizons=detail,
             )
             gate_ev.add(out.gate[b][observe], out.r_new[b][observe], out.m_f[b][observe], classes[observe])
             g_ts.append(out.gate[b][observe & (transition == int(TransitionKind.TEMP_START))])
@@ -480,12 +505,21 @@ def evaluate_natural_episodes(
     standalone: bool = False,
     gate_diagnostics: bool = True,
     max_chunk: int = DEFAULT_MAX_CHUNK,
+    detail_horizons: Sequence[int] | None = None,
+    window_metrics: Sequence[str] = QUERY_METRICS,
+    strata_metrics: Sequence[str] = QUERY_METRICS,
 ) -> EvalResult:
     """Evaluate natural streams (ID, ``id_orthogonal``, OOD stress environments).
 
     Single-pass mode runs once at ``max(horizons)`` and scores every shorter horizon
     as an exact prefix window. ``standalone=True`` evaluates each horizon from zero
     state on the truncated streams (equivalence tests).
+
+    Window records (cumulative, final quarter, stream quarters, ``horizon_drop``) are
+    always written. Conditional strata, gate summaries, and slow-state checkpoints are
+    written for ``detail_horizons`` only (default: every horizon; ``()`` gives a
+    window-only evaluation, as used for non-selected tuning-grid configurations).
+    ``window_metrics`` and ``strata_metrics`` select the query metrics per record set.
     """
     check_split_access(ctx.split, ctx.run_dir)
     _check_model(model, method_id)
@@ -506,7 +540,10 @@ def evaluate_natural_episodes(
         model.shuffle.reset_counters()
     full = [ep if ep.length == H else ep.prefix(H) for ep in episodes]
     rctx = ctx.records(method_id, config_id, seed)
-    common = dict(ctx=ctx, rctx=rctx, method_id=method_id, gate_diagnostics=gate_diagnostics, max_chunk=max_chunk)
+    common = dict(
+        ctx=ctx, rctx=rctx, method_id=method_id, gate_diagnostics=gate_diagnostics, max_chunk=max_chunk,
+        detail_horizons=detail_horizons, window_metrics=window_metrics, strata_metrics=strata_metrics,
+    )
     if not standalone:
         return _natural_pass(model, full, horizons=horizons, quarter_horizon=H, with_horizon_drop=True, **common)
     result = EvalResult()
@@ -685,7 +722,16 @@ def _batched(items: Sequence[Any], key, batch_size: int) -> Iterable[list[Any]]:
             yield rows[i : i + batch_size]
 
 
-def _run_branches(model: EvalModel, cases: Sequence[Any], *, method_id: str, device, max_chunk: int) -> dict[str, OnlineOutput]:
+def _run_branches(model: EvalModel, cases: Sequence[Any], *, method_id: str, device, max_chunk: int, joint: bool = False) -> dict[str, OnlineOutput]:
+    """Both branches of each case. ``joint`` runs them as one batch (half the sequential
+    steps) and returns query logits only; the paired-prefix suite keeps separate,
+    identically shaped batches because it asserts bit-identical pre-divergence logits."""
+    if joint:
+        n = len(cases)
+        out = run_online(model, collate_episodes([c.permanent for c in cases] + [c.temporary for c in cases]),
+                         method_id=method_id, device=device, max_chunk=max_chunk)
+        return {"permanent": OnlineOutput(query_logits=out.query_logits[:n]),
+                "temporary": OnlineOutput(query_logits=out.query_logits[n:])}
     return {
         branch: run_online(
             model, collate_episodes([getattr(c, branch) for c in cases]), method_id=method_id, device=device, max_chunk=max_chunk
@@ -782,11 +828,15 @@ def evaluate_targeted_suite(
     seed: int | None,
     batch_size: int = 128,
     max_chunk: int = DEFAULT_MAX_CHUNK,
+    per_case: bool = True,
 ) -> EvalResult:
-    """Temporary retention (probes ``1..D``), post-reversion recovery, and permanent
-    adaptation delay (right-censored at 16) per case, plus pooled curves and the
-    H2 aggregates (A7 12-cell retention; restricted mean delay and censoring
-    fraction pooled and per distractor count)."""
+    """Temporary retention (probes ``1..D``) and permanent adaptation delay
+    (right-censored at 16) per case; pooled per-cell recovery accuracy, stable NLL
+    and per-probe curves; and the H2 aggregates (A7 12-cell retention; restricted
+    mean delay and censoring fraction pooled and per distractor count).
+
+    ``per_case=False`` writes only the pooled H2 aggregates (used for tuning-grid
+    configurations that trace the trade-off curve)."""
     check_split_access(ctx.split, ctx.run_dir)
     _check_model(model, method_id)
     _reject_for_suites(method_id)
@@ -795,8 +845,9 @@ def evaluate_targeted_suite(
     retention: dict[tuple[int, int], list[float]] = defaultdict(list)
     delays: dict[int, list[tuple[float, bool]]] = defaultdict(list)
     curves: dict[tuple[int, int, str, int], list[float]] = defaultdict(lambda: [0.0, 0])
+    pooled_cell: dict[tuple[int, int, str, str], list[float]] = defaultdict(lambda: [0.0, 0])
     for batch in _batched(cases, key=lambda c: c.distractor_count, batch_size=batch_size):
-        outs = _run_branches(model, batch, method_id=method_id, device=ctx.device, max_chunk=max_chunk)
+        outs = _run_branches(model, batch, method_id=method_id, device=ctx.device, max_chunk=max_chunk, joint=True)
         for b, case in enumerate(batch):
             D, dc, probes = case.burst_length, case.distractor_count, case.probe_event_indices
             n = len(probes)
@@ -809,6 +860,20 @@ def evaluate_targeted_suite(
             ret = temporary_retention(temp.correct == 1.0, D)
             retention[(D, dc)].append(ret)
             delays[dc].append((delay, censored))
+            rec = pooled_cell[(D, dc, "temporary", "recovery_accuracy")]
+            rec[0] += exact_sum(temp.correct[D:])
+            rec[1] += n - D
+            for branch, scores in (("permanent", perm), ("temporary", temp)):
+                if scores.nll is not None:
+                    cell_nll = pooled_cell[(D, dc, branch, "stable_nll")]
+                    cell_nll[0] += exact_sum(scores.nll)
+                    cell_nll[1] += n
+                for j in range(n):
+                    c = curves[(D, dc, branch, j + 1)]
+                    c[0] += float(scores.correct[j])
+                    c[1] += 1
+            if not per_case:
+                continue
             cell = f"targeted/D{D}/dc{dc}"
             result.stratum_records += [
                 rctx.record(
@@ -823,46 +888,34 @@ def evaluate_targeted_suite(
                     stream_hash=public_stream_hash(temp_ep),
                     **_targeted_fields(censored=False, probe_count=D, burst_length=D, distractor_count=dc, branch="temporary"),
                 ),
-                rctx.record(
-                    episode_id=temp_ep.episode_id, horizon=temp_ep.length, window_start=0, window_end=temp_ep.length,
-                    stratum=cell, metric_name="recovery_accuracy", numerator=exact_sum(temp.correct[D:]), denominator=n - D,
-                    stream_hash=public_stream_hash(temp_ep),
-                    **_targeted_fields(censored=False, probe_count=n - D, burst_length=D, distractor_count=dc, branch="temporary"),
-                ),
             ]
-            for branch, scores, ep in (("permanent", perm, perm_ep), ("temporary", temp, temp_ep)):
-                if scores.nll is not None:
-                    result.stratum_records.append(
-                        rctx.record(
-                            episode_id=ep.episode_id, horizon=ep.length, window_start=0, window_end=ep.length,
-                            stratum=cell, metric_name="stable_nll", numerator=exact_sum(scores.nll), denominator=n,
-                            stream_hash=public_stream_hash(ep),
-                            **_targeted_fields(censored=False, probe_count=n, burst_length=D, distractor_count=dc, branch=branch),
-                        )
-                    )
-                for j in range(n):
-                    c = curves[(D, dc, branch, j + 1)]
-                    c[0] += float(scores.correct[j])
-                    c[1] += 1
-    for (D, dc, branch, j), (num, den) in sorted(curves.items()):
-        result.stratum_records.append(
-            rctx.record(
-                episode_id=POOLED_EPISODE_ID, horizon=0, window_start=0, window_end=0,
-                stratum=f"targeted_curve/D{D}/dc{dc}/{branch}/probe{j}", metric_name="stable_accuracy",
-                numerator=num, denominator=int(den), stream_hash=None, probe=j,
+    pooled_common = dict(episode_id=POOLED_EPISODE_ID, horizon=0, window_start=0, window_end=0, stream_hash=None)
+    if per_case:
+        for (D, dc, branch, j), (num, den) in sorted(curves.items()):
+            result.stratum_records.append(
+                rctx.record(stratum=f"targeted_curve/D{D}/dc{dc}/{branch}/probe{j}", metric_name="stable_accuracy",
+                            numerator=num, denominator=int(den), probe=j, **pooled_common)
             )
-        )
+        for (D, dc, branch, metric), (num, den) in sorted(pooled_cell.items()):
+            result.stratum_records.append(
+                rctx.record(stratum=f"targeted_cell/D{D}/dc{dc}/{branch}", metric_name=metric, numerator=num, denominator=int(den),
+                            **pooled_common)
+            )
     summary = aggregate_temporary_retention(retention)
     all_delays = [d for rows in delays.values() for d in rows]
     pooled_delay = restricted_mean_delay([d for d, _ in all_delays], [c for _, c in all_delays])
     per_dc = {dc: restricted_mean_delay([d for d, _ in rows], [c for _, c in rows]) for dc, rows in sorted(delays.items())}
     summary.update({"delay_pooled": pooled_delay, "delay_by_distractor_count": {str(k): v for k, v in per_dc.items()}})
     result.summary["targeted"] = summary
-    pooled_common = dict(episode_id=POOLED_EPISODE_ID, horizon=0, window_start=0, window_end=0, stream_hash=None)
     n_h2 = sum(len(retention.get((D, dc), ())) for D in H2_BURSTS for dc in H2_DISTRACTOR_COUNTS)
     result.stratum_records.append(
         rctx.record(stratum="targeted_summary", metric_name="h2_temporary_retention", numerator=None, denominator=n_h2,
                     value=summary["h2_temporary_retention"], **pooled_common)
+    )
+    d16 = [v for (D, _), rows in retention.items() if D == OUT_OF_RANGE_BURST for v in rows]
+    result.stratum_records.append(
+        rctx.record(stratum="targeted_summary/D16", metric_name="temporary_retention", numerator=exact_sum(d16),
+                    denominator=len(d16), **pooled_common)
     )
     for label, stats in (("all", pooled_delay), *((f"dc{k}", v) for k, v in per_dc.items())):
         n = stats["n_cases"]

@@ -49,6 +49,8 @@ TARGETED_FIELDS: tuple[str, ...] = ("censored", "probe_count", "burst_length", "
 POOLED_EPISODE_ID = "pooled"
 
 QUERY_METRICS: tuple[str, ...] = ("accuracy", "tie_frequency", "nll", "brier", "ece")
+# Compact record set: accuracy and NLL only (calibration metrics stay on the main windows).
+CORE_QUERY_METRICS: tuple[str, ...] = ("accuracy", "nll")
 PROBABILITY_METRICS: frozenset[str] = frozenset({"nll", "brier", "ece"})
 ECE_BINS = 10
 
@@ -59,6 +61,18 @@ POST_PERMANENT_BINS: tuple[tuple[str, int, int | None], ...] = (
     ("1", 1, 1), ("2", 2, 2), ("3-4", 3, 4), ("5-8", 5, 8), ("9-16", 9, 16), ("17+", 17, None),
 )
 GLOBAL_EVENT_AGE_BINS: tuple[tuple[str, int, int | None], ...] = (("0-15", 0, 15), ("16-63", 16, 63), ("64-255", 64, 255), ("256+", 256, None))
+# (stratum, has wrong-old-value rate) in the order ``conditional_strata`` emits them.
+CONDITIONAL_STRATA: tuple[tuple[str, bool], ...] = (
+    ("stable_regime", False),
+    ("ordinary_stable", False),
+    ("recent_permanent", True),
+    ("active_temporary", False),
+    ("rapid_tracking", False),
+    *((f"post_reversion/{lab}", False) for lab, _, _ in POST_REVERSION_BINS),
+    *((f"post_permanent_all/{lab}", True) for lab, _, _ in POST_PERMANENT_BINS),
+    *((f"post_permanent_clean/{lab}", True) for lab, _, _ in POST_PERMANENT_BINS),
+    *((f"global_event_age/{lab}", False) for lab, _, _ in GLOBAL_EVENT_AGE_BINS),
+)
 SLOW_STATE_CHECKPOINTS: tuple[int, ...] = (128, 256, 512, 1024, 2048, 4096, 8192, 16384)
 RESIDUAL_QUANTILES: tuple[tuple[str, float], ...] = (("p50", 0.50), ("p90", 0.90), ("p99", 0.99))
 
@@ -467,11 +481,12 @@ def _query_metric_records(
     window: tuple[int, int],
     wrong_old: bool,
     stream_hash: str,
+    metrics: Sequence[str] = QUERY_METRICS,
 ) -> list[dict[str, Any]]:
     sub = q.scores.subset(mask)
     common = dict(episode_id=q.episode_id, horizon=horizon, window_start=window[0], window_end=window[1], stratum=stratum, stream_hash=stream_hash)
     out = []
-    for name in QUERY_METRICS:
+    for name in metrics:
         num, den = metric_parts(sub, name)
         out.append(ctx.record(metric_name=name, numerator=num, denominator=den, **common))
     if wrong_old:
@@ -496,6 +511,9 @@ def natural_episode_records(
     horizons: Sequence[int],
     quarter_horizon: int | None,
     stream_hashes: Mapping[int, str] | None = None,
+    strata_horizons: Sequence[int] | None = None,
+    window_metrics: Sequence[str] = QUERY_METRICS,
+    strata_metrics: Sequence[str] = QUERY_METRICS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Window records (``all``, ``final_quarter``, stream quarters) and conditional
     stratum records for every horizon prefix of one episode.
@@ -503,7 +521,9 @@ def natural_episode_records(
     Returns ``(episode_records, stratum_records)``. Stream quarters are emitted only
     for ``quarter_horizon`` (the maximum horizon of a single-pass evaluation). Records
     of horizon ``H`` carry ``stream_hashes[H]`` (the hash of the length-``H`` prefix);
-    the default is ``q.stream_hash`` for every horizon.
+    the default is ``q.stream_hash`` for every horizon. Conditional strata are
+    emitted for ``strata_horizons`` only (default: every horizon). ``window_metrics``
+    and ``strata_metrics`` select the query metrics written per window and stratum.
     """
     episode_records: list[dict[str, Any]] = []
     stratum_records: list[dict[str, Any]] = []
@@ -521,11 +541,14 @@ def natural_episode_records(
             for qname, qkind in qtypes:
                 episode_records += _query_metric_records(
                     ctx, q, in_w & (q.kind == qkind), stratum=f"{wname}_{qname}", horizon=H, window=(lo, hi), wrong_old=False,
-                    stream_hash=h_hash,
+                    stream_hash=h_hash, metrics=window_metrics,
                 )
+        if strata_horizons is not None and H not in strata_horizons:
+            continue
         for stratum, mask, wrong_old in conditional_strata(q):
             stratum_records += _query_metric_records(
-                ctx, q, in_h & mask, stratum=stratum, horizon=H, window=(0, H), wrong_old=wrong_old, stream_hash=h_hash
+                ctx, q, in_h & mask, stratum=stratum, horizon=H, window=(0, H), wrong_old=wrong_old, stream_hash=h_hash,
+                metrics=strata_metrics,
             )
     return episode_records, stratum_records
 

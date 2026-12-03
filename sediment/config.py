@@ -22,6 +22,8 @@ import yaml
 from sediment import PROTOCOL_VERSION, SCHEMA_VERSION
 
 KEY_MODES = ("random_unit", "orthogonal_qr", "clustered")
+# Idle-gap lengths G of research.md 8.3 (gap 0 is the paired no-gap control).
+DEFAULT_IDLE_GAP_LENGTHS: tuple[int, ...] = (0, 32, 128, 512, 2048, 8192)
 _ZIPF_PATTERN = re.compile(r"^zipf_([0-9]+(?:\.[0-9]+)?)$")
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -275,6 +277,10 @@ class EvalConfig:
     paired_prefix_cases: int
     targeted_cases: int
     idle_gap_cases: int
+    idle_gap_lengths: tuple[int, ...] = DEFAULT_IDLE_GAP_LENGTHS
+    # Evaluate every principal-family grid configuration on the targeted suite to trace
+    # the retention vs adaptation-delay trade-off curve.
+    tradeoff_grid: bool = True
 
     def __post_init__(self) -> None:
         w = "evaluation"
@@ -317,10 +323,17 @@ class EvalConfig:
         _name(self.diagnostic_environment, f"{w}.diagnostic_environment")
         for field in ("paired_prefix_cases", "targeted_cases", "idle_gap_cases"):
             _int(getattr(self, field), f"{w}.{field}", minimum=1)
+        gaps = _int_tuple(self.idle_gap_lengths, f"{w}.idle_gap_lengths", minimum=0)
+        _strictly_increasing(gaps, f"{w}.idle_gap_lengths")
+        if gaps[0] != 0:
+            raise ConfigError(f"{w}.idle_gap_lengths: must start with the no-gap control 0")
+        object.__setattr__(self, "idle_gap_lengths", gaps)
+        if not isinstance(self.tradeoff_grid, bool):
+            raise ConfigError(f"{w}.tradeoff_grid: expected bool, got {self.tradeoff_grid!r}")
 
     def to_dict(self) -> dict[str, Any]:
         out = dataclasses.asdict(self)
-        for key in ("horizons", "ood_environments", "ood_horizons", "orthogonal_horizons"):
+        for key in ("horizons", "ood_environments", "ood_horizons", "orthogonal_horizons", "idle_gap_lengths"):
             out[key] = list(out[key])
         return out
 
@@ -523,3 +536,21 @@ def load_experiment_config(path: str | Path, environments_path: str | Path | Non
     path = Path(path)
     env_path = Path(environments_path) if environments_path is not None else path.parent / "environments.yaml"
     return experiment_config_from_dict(_load_yaml(path), load_environments(env_path))
+
+
+def resolved_config_yaml(config: ExperimentConfig) -> str:
+    """``config.resolved.yaml`` text: the fully resolved configuration, environments included."""
+    return yaml.safe_dump(config.to_dict(), sort_keys=True, default_flow_style=False)
+
+
+def load_resolved_config(path: str | Path) -> ExperimentConfig:
+    """Rebuild an ``ExperimentConfig`` from ``config.resolved.yaml`` (see ``to_dict``)."""
+    data = dict(_load_yaml(Path(path)))
+    envs_raw = _require_mapping(data.pop("environments", None), "environments")
+    envs = {}
+    for name, body in envs_raw.items():
+        body = dict(_require_mapping(body, f"environments.{name}"))
+        if body.pop("name", name) != name:
+            raise ConfigError(f"environments.{name}: name does not match its key")
+        envs[str(name)] = environment_from_dict(str(name), body)
+    return experiment_config_from_dict(data, envs)

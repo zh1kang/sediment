@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import subprocess
 import sys
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -22,7 +23,12 @@ import numpy as np
 from sediment import PROTOCOL_VERSION, SCHEMA_VERSION
 from sediment.config import ExperimentConfig, canonical_json, sha256_hex
 from sediment.data.events import EpisodeData, EventKind
-from sediment.data.generator import generate_episode, generate_train_batch, public_stream_hash, target_stream_hash
+from sediment.data.generator import (
+    generate_episode,
+    generate_train_batch,
+    public_stream_hash,
+    target_stream_hash,
+)
 from sediment.data.schedules import (
     iter_idle_gap_suite,
     iter_paired_prefix_suite,
@@ -61,8 +67,22 @@ def _linalg_library(deps: dict[str, Any], name: str) -> str:
     return f"{entry.get('name', 'unknown')} {entry.get('version', 'unknown')}"
 
 
+def cpu_model() -> str:
+    """CPU model name (Linux ``/proc/cpuinfo``, macOS ``sysctl``), else ``platform.processor()``."""
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    if sys.platform == "darwin":
+        out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, check=False)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    return platform.processor() or platform.machine()
+
+
 def platform_fingerprint() -> dict[str, str]:
-    """Interpreter, OS/architecture, package versions, and NumPy BLAS/LAPACK build."""
+    """Interpreter, OS/architecture, CPU model, package versions, and NumPy BLAS/LAPACK build."""
     import torch
     import yaml
 
@@ -72,6 +92,7 @@ def platform_fingerprint() -> dict[str, str]:
         "python_implementation": platform.python_implementation(),
         "system": platform.system(),
         "machine": platform.machine(),
+        "cpu_model": cpu_model(),
         "byteorder": sys.byteorder,
         "numpy": np.__version__,
         "numpy_blas": _linalg_library(deps, "blas"),
@@ -175,6 +196,11 @@ def _section_specs(config: ExperimentConfig) -> Iterator[tuple[str, str]]:
     yield "diagnostic/idle_gap", ev.diagnostic_split
 
 
+def manifest_sections(config: ExperimentConfig) -> list[tuple[str, str]]:
+    """``(section name, split)`` of every fixed-episode section, in manifest order."""
+    return list(_section_specs(config))
+
+
 def _build_section(config: ExperimentConfig, name: str, split: str) -> dict[str, Any]:
     ev = config.evaluation
     seed = config.master_seed
@@ -202,7 +228,7 @@ def _build_section(config: ExperimentConfig, name: str, split: str) -> dict[str,
             extra = {"burst_length": case.burst_length, "distractor_count": case.distractor_count}
             cases.append(_case_record(seed, split, env.name, case.episode_index, extra, {"permanent": case.permanent, "temporary": case.temporary}))
     elif name == "diagnostic/idle_gap":
-        for case in iter_idle_gap_suite(env, master_seed=seed, split=split, num_cases=ev.idle_gap_cases):
+        for case in iter_idle_gap_suite(env, master_seed=seed, split=split, num_cases=ev.idle_gap_cases, gaps=ev.idle_gap_lengths):
             s = case.spec
             extra = {"key_mode": s.key_mode, "write_count": s.write_count, "pre_gap_override": s.pre_gap_override}
             cases.append(_case_record(seed, split, env.name, s.episode_index, extra, {f"G{G}": ep for G, ep in case.episodes.items()}))

@@ -22,7 +22,12 @@ from sediment.data.events import (
     EventKind,
     TransitionKind,
 )
-from sediment.rng import EpisodeStreams, numpy_generator, train_episode_index, train_split_name
+from sediment.rng import (
+    EpisodeStreams,
+    numpy_generator,
+    train_episode_index,
+    train_split_name,
+)
 
 UNIT_NORM_TOL = 1e-6
 ORTHOGONALITY_TOL = 1e-5

@@ -27,7 +27,12 @@ from sediment.models.baselines import (
     SingleBankMemory,
     TableThresholdBaseline,
 )
-from sediment.models.bayes import ID_PRIOR, SMOOTHED_EPS, BayesPrior, CausalBayesianFilter
+from sediment.models.bayes import (
+    ID_PRIOR,
+    SMOOTHED_EPS,
+    BayesPrior,
+    CausalBayesianFilter,
+)
 from sediment.models.evidence import R_DEFAULT
 from sediment.models.gates import (
     DUAL_INSTANT_MASK,

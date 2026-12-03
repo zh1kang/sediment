@@ -15,14 +15,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from sediment.config import EnvironmentConfig
+from sediment.config import DEFAULT_IDLE_GAP_LENGTHS, EnvironmentConfig
 from sediment.data.events import EpisodeData, EventKind
 from sediment.data.generator import (
     LatentSimulator,
-    sample_other_value,
     episode_id_for,
     generate_episode,
     sample_other_key,
+    sample_other_value,
     start_episode,
 )
 from sediment.rng import EpisodeStreams
@@ -47,7 +47,7 @@ TARGETED_PROBES = 32
 IDLE_GAP_KEY_MODES = ("orthogonal_qr", "random_unit")
 IDLE_GAP_WRITE_COUNTS = (4, 8)
 IDLE_GAP_OVERRIDE = (False, True)
-IDLE_GAP_LENGTHS = (0, 32, 128, 512, 2048, 8192)
+IDLE_GAP_LENGTHS = DEFAULT_IDLE_GAP_LENGTHS
 IDLE_GAP_SPACING = 4
 IDLE_GAP_OVERRIDE_OBS = 4
 

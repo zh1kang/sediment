@@ -35,9 +35,18 @@ def write_json_atomic(path: str | Path, obj: Any) -> None:
     _replace_atomic(Path(path), text.encode("utf-8"))
 
 
+def write_bytes_atomic(path: str | Path, data: bytes) -> None:
+    """Write raw bytes (text, images) via temp file and ``os.replace``."""
+    _replace_atomic(Path(path), bytes(data))
+
+
 def read_json(path: str | Path) -> Any:
     with Path(path).open("r", encoding="utf-8") as fh:
         return json.load(fh)
+
+
+class ImmutableFileError(FileExistsError):
+    """An immutable artifact already exists with different content."""
 
 
 def write_json_immutable(path: str | Path, obj: Any) -> bool:
@@ -48,7 +57,7 @@ def write_json_immutable(path: str | Path, obj: Any) -> bool:
     path = Path(path)
     if path.exists():
         if read_json(path) != json.loads(json.dumps(obj, allow_nan=False)):
-            raise FileExistsError(f"{path} exists with different content and is immutable")
+            raise ImmutableFileError(f"{path} exists with different content and is immutable")
         return False
     write_json_atomic(path, obj)
     return True

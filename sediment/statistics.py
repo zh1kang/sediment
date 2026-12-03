@@ -182,6 +182,7 @@ class BootstrapResult:
     valid_episodes: int
     total_episodes: int
     validity_mismatches: int
+    valid_episodes_per_seed: dict[str, int]
     stratified: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -349,6 +350,7 @@ def paired_bootstrap(
         valid_episodes=int(valid.any(axis=0).sum()),
         total_episodes=E,
         validity_mismatches=mismatches,
+        valid_episodes_per_seed={str(s): int(valid[i].sum()) for i, s in enumerate(a.seeds)},
         stratified=groups is not None,
     )
 
@@ -359,8 +361,15 @@ def paired_bootstrap(
 
 
 def _missing_seeds(result: BootstrapResult, expected_seeds: Iterable[int]) -> list[int]:
-    observed = set(result.observed_seeds_a)
-    return sorted(s for s in expected_seeds if s not in observed)
+    """Expected seeds with fewer valid paired episodes than the most complete seed.
+
+    Streams are shared across seeds, so every complete seed has the same valid
+    episodes; a smaller count means records of that seed (or of its paired
+    comparator seed) are missing.
+    """
+    counts = result.valid_episodes_per_seed
+    full = max(counts.values(), default=0)
+    return sorted(s for s in expected_seeds if full == 0 or counts.get(str(s), 0) < full)
 
 
 def _summary(result: BootstrapResult) -> dict[str, Any]:

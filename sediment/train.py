@@ -40,11 +40,29 @@ from torch import Tensor, nn
 
 from sediment import SCHEMA_VERSION
 from sediment.config import ExperimentConfig, TrainingConfig, canonical_json, sha256_hex
-from sediment.data.events import CollatedEpisodes, EpisodeData, EventKind, collate_episodes
-from sediment.data.generator import generate_episode, generate_train_batch, public_stream_hash, target_stream_hash
-from sediment.io import append_jsonl_atomic, read_json, read_jsonl, rewrite_jsonl_atomic, save_torch_atomic, write_json_atomic
+from sediment.data.events import (
+    CollatedEpisodes,
+    EpisodeData,
+    EventKind,
+    collate_episodes,
+)
+from sediment.data.generator import (
+    generate_episode,
+    generate_train_batch,
+    public_stream_hash,
+    target_stream_hash,
+)
+from sediment.io import (
+    append_jsonl_atomic,
+    read_json,
+    read_jsonl,
+    rewrite_jsonl_atomic,
+    save_torch_atomic,
+    write_json_atomic,
+)
 from sediment.metrics import exact_sum, score_logits
-from sediment.models import MODEL_ROSTER, build_model_for_env, config_id as make_config_id, select_view
+from sediment.models import MODEL_ROSTER, build_model_for_env, select_view
+from sediment.models import config_id as make_config_id
 from sediment.models.memory import OnlineMemory
 
 logger = logging.getLogger(__name__)

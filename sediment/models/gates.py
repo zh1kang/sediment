@@ -16,7 +16,11 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from sediment.models.evidence import EVIDENCE_FEATURE_INDEX, NUM_FEATURES, SLOW_FEATURE_INDICES
+from sediment.models.evidence import (
+    EVIDENCE_FEATURE_INDEX,
+    NUM_FEATURES,
+    SLOW_FEATURE_INDICES,
+)
 
 GATE_HIDDEN = 32
 INITIAL_WRITE = 0.25
