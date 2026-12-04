@@ -7,6 +7,8 @@
 * ``delta_wide``: one ``[V, 2*d_k]`` bank addressed by the unit-norm wide key
   ``cat([k, k2]) / sqrt(2)``; element count matches ``F`` + ``S``.
 * ``table_threshold``: exact opaque-key table with consecutive-run evidence.
+* ``table_refute``: the same table with the three-rule policy of amendment 1.1.0
+  (section 2.3) on exact keys and integer run counts.
 * ``oracle``: returns private targets (metric plumbing and ceiling only).
 * ``chance``: analytical uniform reference.
 """
@@ -42,6 +44,7 @@ from sediment.models.state import MemoryState
 GATED_DELTA_INITIAL_ALPHA = 0.99
 GATED_DELTA_INITIAL_BETA = 0.75
 TABLE_THRESHOLD_GRID: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 12, 16)
+TABLE_REFUTE_GRID: tuple[int, ...] = (7, 8, 9, 10, 12)
 ORACLE_LOGIT = 64.0
 
 
@@ -131,12 +134,13 @@ class TableThresholdBaseline(OnlineMemory):
 
     input_view = "symbolic"
     probabilistic = False
+    method_name = "table_threshold"
 
     def __init__(self, *, K: int, V: int, h: int, R: int = R_DEFAULT) -> None:
         super().__init__()
         if not 1 <= h <= R:
             raise ValueError(f"h must be in 1..{R}, got {h}")
-        self.method_id = "table_threshold"
+        self.method_id = self.method_name
         self.K, self.num_values, self.h, self.R = int(K), int(V), int(h), int(R)
 
     def initial_state(self, batch_size: int, device: torch.device | str | None = None) -> MemoryState:
@@ -178,8 +182,8 @@ class TableThresholdBaseline(OnlineMemory):
 
         same = valid & (y == last)
         run_new = torch.where(same, (run + 1).clamp(max=self.R), torch.ones_like(run))
-        commit = ~valid | (run_new >= self.h)
-        stable_new = torch.where(commit, y, stable)
+        commit, value = self._commit(y, last, stable, valid, same, run_new)
+        stable_new = torch.where(commit, value, stable)
         tab["last_val"][rows, key] = torch.where(observe, y, last)
         tab["stable_val"][rows, key] = torch.where(observe, stable_new, stable)
         tab["run_count"][rows, key] = torch.where(observe, run_new, run)
@@ -191,10 +195,39 @@ class TableThresholdBaseline(OnlineMemory):
             diag = {"observe": observe, "run_count": run_new, "commit": commit & observe}
         return logits, state, diag
 
+    def _commit(self, y: Tensor, last: Tensor, stable: Tensor, valid: Tensor, same: Tensor, run_new: Tensor) -> tuple[Tensor, Tensor]:
+        """``(commit, value)`` after observing ``y`` (``same``: ``y`` repeats ``last``)."""
+        return ~valid | (run_new >= self.h), y
+
     def _one_hot(self, idx: Tensor) -> Tensor:
         known = idx >= 0
         oh = nn.functional.one_hot(idx.clamp(min=0).to(torch.int64), self.num_values).to(torch.float32)
         return oh * known[:, None].to(torch.float32)
+
+
+class TableRefuteBaseline(TableThresholdBaseline):
+    """``table_refute``: exact-key table with the three-rule policy (amendment 1.1.0, 2.3).
+
+    State and accounting equal ``table_threshold`` (``13 * K`` bytes per stream). On an
+    observation ``y`` of a key with committed value ``stable`` and last value ``last``:
+
+    1. first observation of the key: commit ``y``;
+    2. ``y == stable``: keep;
+    3. ``y != last`` and ``last != stable``: commit ``last`` (the previous candidate
+       outlasted a temporary value, so it was permanent);
+    4. ``y == last`` and the run of ``y`` reaches ``h``: commit ``y``;
+    5. otherwise keep.
+
+    Run counts are integers capped at ``R``; ``h <= R`` keeps rule 4 exact.
+    """
+
+    method_name = "table_refute"
+
+    def _commit(self, y: Tensor, last: Tensor, stable: Tensor, valid: Tensor, same: Tensor, run_new: Tensor) -> tuple[Tensor, Tensor]:
+        hold = valid & (y == stable)
+        commit_last = valid & ~hold & ~same & (last != stable)
+        commit_run = valid & ~hold & same & (run_new >= self.h)
+        return ~valid | commit_last | commit_run, torch.where(commit_last, last, y)
 
 
 class OracleBaseline:

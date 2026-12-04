@@ -80,6 +80,7 @@ from sediment.metrics import (
     horizon_drop_record,
     idle_gap_summary,
     latent_stable_at,
+    mix_episode_records,
     mixture_metrics,
     natural_episode_records,
     previous_stable_values,
@@ -90,8 +91,13 @@ from sediment.metrics import (
     temporary_retention,
 )
 from sediment.models import (
+    GRIDS,
+    LONG_REPORTED_FAMILIES,
     MODEL_ROSTER,
+    ORIGINAL_GRIDS,
+    ORIGINAL_PRINCIPAL_FAMILIES,
     PRINCIPAL_BASELINE_FAMILIES,
+    config_id as make_config_id,
     make_intervention,
     select_view,
 )
@@ -99,7 +105,13 @@ from sediment.models.baselines import ChanceReference, OracleBaseline
 from sediment.models.bayes import CausalBayesianFilter
 from sediment.models.memory import DualBankMemory, OnlineMemory
 from sediment.rng import STATISTICS_SEED
-from sediment.train import assert_warmup, evaluate_validation, parameter_checksum
+from sediment.train import (
+    VALIDATION_LONG_SPLIT,
+    VALIDATION_SPLIT,
+    assert_warmup,
+    evaluate_validation,
+    parameter_checksum,
+)
 
 PROTOCOL_FILE = "protocol.json"
 SELECTION_FILE = "selection.json"
@@ -117,6 +129,24 @@ SELECTION_RULE = (
     "maximum validation stable-query episode-macro accuracy; tie-break minimum validation "
     "stable-query episode-macro NLL; then lexicographic config_id"
 )
+TABLE_SELECTION_RULE = "maximum validation stable-query episode-macro accuracy, then lexicographic config_id"
+# The two sealed selections of amendment 1.1.0, section 4.
+SELECTION_POOLS: dict[str, dict[str, Any]] = {
+    "original": {
+        "split": VALIDATION_SPLIT,
+        "window": "whole stream",
+        "principal_families": ORIGINAL_PRINCIPAL_FAMILIES,
+        "grids": ORIGINAL_GRIDS,
+        "reported_families": ("table_threshold",),
+    },
+    "long": {
+        "split": VALIDATION_LONG_SPLIT,
+        "window": "final quarter [3L/4, L)",
+        "principal_families": PRINCIPAL_BASELINE_FAMILIES,
+        "grids": GRIDS,
+        "reported_families": LONG_REPORTED_FAMILIES,
+    },
+}
 DEFAULT_MAX_CHUNK = 1024
 
 
@@ -136,10 +166,14 @@ __all__ = [
     "evaluate_paired_prefix_suite",
     "evaluate_targeted_suite",
     "load_verified_selection",
+    "missing_selection_candidates",
+    "rank_candidates",
     "record_failure",
     "run_online",
     "seal",
     "select_baselines_from_validation",
+    "selected_config_ids",
+    "selection_pool",
     "validation_candidate",
     "write_eval_result",
     "write_json_atomic",
@@ -252,6 +286,7 @@ class OnlineOutput:
 
     query_logits: list[np.ndarray] | None  # None for the analytical chance reference
     gate: np.ndarray | None = None  # [B, T]
+    mix: np.ndarray | None = None  # [B, T] (two-path memories)
     r_new: np.ndarray | None = None
     m_f: np.ndarray | None = None
     observe: np.ndarray | None = None
@@ -324,6 +359,8 @@ def run_online(
                 out.query_logits[s].append(logits_np[s, rows])
             if gates:
                 gate_parts["gate"].append(diag["gate"].to(torch.float64).cpu().numpy())
+                if "mix" in diag:
+                    gate_parts["mix"].append(diag["mix"].to(torch.float64).cpu().numpy())
                 gate_parts["r_new"].append(diag["r_new"].to(torch.float64).cpu().numpy())
                 gate_parts["m_f"].append(diag["z"][..., 0].to(torch.float64).cpu().numpy())
             if diagnostics == "full":
@@ -342,6 +379,8 @@ def run_online(
     out.query_logits = [np.concatenate(parts, axis=0) if parts else np.zeros((0, V)) for parts in out.query_logits]
     if gates:
         out.gate, out.r_new, out.m_f = (np.concatenate(gate_parts[k], axis=1) for k in ("gate", "r_new", "m_f"))
+        if gate_parts["mix"]:
+            out.mix = np.concatenate(gate_parts["mix"], axis=1)
     if diagnostics == "full":
         out.observe = np.concatenate(gate_parts["observe"], axis=1)
     if support:
@@ -452,6 +491,11 @@ def _natural_pass(
                 rctx, episode_id=ep.episode_id, stream_hashes=hashes, gate=out.gate[b], observe=observe,
                 classes=classes, horizons=detail,
             )
+            if out.mix is not None:
+                result.gate_records += mix_episode_records(
+                    rctx, episode_id=ep.episode_id, stream_hashes=hashes, mix=out.mix[b], observe=observe,
+                    classes=classes, horizons=detail,
+                )
             gate_ev.add(out.gate[b][observe], out.r_new[b][observe], out.m_f[b][observe], classes[observe])
             g_ts.append(out.gate[b][observe & (transition == int(TransitionKind.TEMP_START))])
             g_perm.append(out.gate[b][observe & (transition == int(TransitionKind.PERMANENT))])
@@ -605,14 +649,25 @@ def build_sediment_interventions(
 
 
 def validation_candidate(
-    model: OnlineMemory, collated: CollatedEpisodes, *, method_id: str, config_id: str, seed: int | None, device: torch.device | str = "cpu"
+    model: OnlineMemory,
+    collated: CollatedEpisodes,
+    *,
+    method_id: str,
+    config_id: str,
+    seed: int | None,
+    device: torch.device | str = "cpu",
+    split: str = VALIDATION_SPLIT,
+    window: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
-    """Validation scores of one baseline configuration (or one learned seed)."""
-    scores = evaluate_validation(model, collated, device)
+    """Validation scores of one baseline configuration (or one learned seed) on
+    ``split``; ``window`` restricts scoring to queries in ``[start, end)``."""
+    scores = evaluate_validation(model, collated, device, window=window)
     return {
         "method_id": method_id,
         "config_id": config_id,
         "seed": seed,
+        "split": split,
+        "window": scores["window"],
         "stable_accuracy_macro": scores["stable_accuracy_macro"],
         "stable_nll_macro": scores["stable_nll_macro"],
     }
@@ -632,6 +687,8 @@ def _aggregate_candidates(candidates: Iterable[Mapping[str, Any]], expected_seed
             raise ValueError(f"{cid}: seed-averaged selection needs seeds {sorted(expected_seeds)}, got {sorted(seeds)}")
         if not learned and seeds != [None]:
             raise ValueError(f"{cid}: deterministic baselines have one unseeded score")
+        if any(r["stable_accuracy_macro"] is None for r in rows):
+            raise ValueError(f"{cid}: no stable query in the scored window")
         accs = [r["stable_accuracy_macro"] for r in rows]
         nlls = [r["stable_nll_macro"] for r in rows]
         out.append(
@@ -646,45 +703,145 @@ def _aggregate_candidates(candidates: Iterable[Mapping[str, Any]], expected_seed
     return out
 
 
+def _in_pool(candidate: Mapping[str, Any], families: Sequence[str], grids: Mapping[str, Sequence[Mapping[str, Any]]]) -> bool:
+    method_id = candidate["method_id"]
+    if method_id not in families:
+        return False
+    if MODEL_ROSTER[method_id].learned:
+        return True
+    return candidate["config_id"] in {make_config_id(method_id, p) for p in grids[method_id]}
+
+
+def rank_candidates(rows: Iterable[Mapping[str, Any]], *, probabilistic: bool) -> list[Mapping[str, Any]]:
+    """Maximum stable accuracy, then minimum stable NLL, then ``config_id``. Candidates
+    without probabilities (``probabilistic=False``: the exact tables) rank by accuracy,
+    then ``config_id``."""
+    rows = list(rows)
+    if probabilistic:
+        if any(c["stable_nll_macro"] is None for c in rows):
+            raise ValueError("candidates ranked by NLL need a validation NLL")
+        return sorted(rows, key=lambda c: (-c["stable_accuracy_macro"], c["stable_nll_macro"], c["config_id"]))
+    return sorted(rows, key=lambda c: (-c["stable_accuracy_macro"], c["config_id"]))
+
+
+def _select_pool(name: str, candidates: Sequence[Mapping[str, Any]], expected_seeds: Sequence[int] | None) -> dict[str, Any]:
+    spec = SELECTION_POOLS[name]
+    rows = [c for c in candidates if c.get("split") == spec["split"]]
+    principal_rows = [c for c in rows if _in_pool(c, spec["principal_families"], spec["grids"])]
+    principal = rank_candidates(_aggregate_candidates(principal_rows, expected_seeds), probabilistic=True)
+    if not principal:
+        raise ValueError(f"selection {name!r}: no principal baseline candidates on {spec['split']!r}")
+    pool: dict[str, Any] = {
+        "split": spec["split"],
+        "window": spec["window"],
+        "principal_families": list(spec["principal_families"]),
+        "principal": principal[0],
+        "principal_ranking": principal,
+    }
+    for family in spec["reported_families"]:
+        family_rows = [c for c in rows if _in_pool(c, (family,), spec["grids"])]
+        ranked = rank_candidates(_aggregate_candidates(family_rows, None), probabilistic=MODEL_ROSTER[family].probabilistic)
+        pool[family] = ranked[0] if ranked else None
+        pool[f"{family}_ranking"] = ranked
+    return pool
+
+
+def missing_selection_candidates(candidates: Iterable[Mapping[str, Any]], expected_seeds: Sequence[int]) -> list[str]:
+    """Registered validation candidates absent from ``candidates``: every grid
+    configuration of every family of both selections, and every expected seed of each
+    learned principal family, each on both validation splits (``split|config_id|seed``)."""
+    present = {(c.get("split"), c["config_id"] if not MODEL_ROSTER[c["method_id"]].learned else c["method_id"], c["seed"])
+               for c in candidates}
+    families = dict.fromkeys(f for spec in SELECTION_POOLS.values() for f in (*spec["principal_families"], *spec["reported_families"]))
+    missing = []
+    for split in dict.fromkeys(spec["split"] for spec in SELECTION_POOLS.values()):
+        for family in families:
+            if MODEL_ROSTER[family].learned:
+                required = [(family, seed) for seed in expected_seeds]
+            else:
+                required = [(cid, None) for cid in dict.fromkeys(make_config_id(family, p) for spec in SELECTION_POOLS.values()
+                                                                for p in spec["grids"].get(family, ()))]
+            missing += [f"{split}|{key}|{seed}" for key, seed in required if (split, key, seed) not in present]
+    return missing
+
+
 def select_baselines_from_validation(
     candidates: Iterable[Mapping[str, Any]],
     *,
     out_path: str | Path,
-    expected_seeds: Sequence[int] | None = None,
+    expected_seeds: Sequence[int],
     protocol: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Frozen selection rule (B5): among ``dual_fixed``, ``dual_surprise``,
-    ``dual_evidence``, ``dual_threshold`` and ``dual_trainable_constant`` (seed-averaged
-    ``best.pt`` scores), choose the maximum validation stable macro accuracy, then the
-    minimum validation stable NLL, then the lexicographically smallest ``config_id``.
-    ``table_threshold`` is tuned by accuracy, then ``config_id`` (no NLL). Writes an
-    immutable sealed ``selection.json``; an existing file must be identical."""
-    eligible = set(PRINCIPAL_BASELINE_FAMILIES) | {"table_threshold"}
-    pool = _aggregate_candidates([c for c in candidates if c["method_id"] in eligible], expected_seeds)
-    principal = [c for c in pool if c["method_id"] in PRINCIPAL_BASELINE_FAMILIES]
-    if not principal:
-        raise ValueError("no principal baseline candidates")
-    if any(c["stable_nll_macro"] is None for c in principal):
-        raise ValueError("principal candidates need a validation NLL")
-    principal.sort(key=lambda c: (-c["stable_accuracy_macro"], c["stable_nll_macro"], c["config_id"]))
-    tables = sorted((c for c in pool if c["method_id"] == "table_threshold"), key=lambda c: (-c["stable_accuracy_macro"], c["config_id"]))
+    """Frozen selection rules (research.md 8.1, FINAL_PLAN B5, amendment 1.1.0 section 4).
+
+    Every candidate carries the ``split`` it was scored on. Two selections are made:
+
+    * ``original``: ``validation`` scores (whole stream), the 1.0.0 principal families
+      (``dual_fixed``, ``dual_surprise``, ``dual_evidence``, ``dual_threshold``,
+      ``dual_trainable_constant``) and the 1.0.0 grids only, plus ``table_threshold``;
+    * ``long``: ``validation_long`` scores (final quarter), every principal family
+      (``dual_novelty`` and the extended ``dual_fixed`` grid included), plus
+      ``table_threshold``, ``table_refute`` and ``dual_twopath_rule`` per family.
+
+    Principal pools and ``dual_twopath_rule`` rank by maximum stable macro accuracy,
+    then minimum stable NLL, then the lexicographically smallest ``config_id``; tables
+    rank by accuracy, then ``config_id``. Learned candidates are seed-averaged
+    ``best.pt`` scores. Writes an immutable sealed ``selection.json``; an existing file
+    must be identical.
+
+    Refuses to seal (``SelectionGateError``) unless every registered candidate is
+    present (``missing_selection_candidates``): a selection over a partial grid or over
+    some seeds only is not the frozen rule."""
+    rows = list(candidates)
+    unknown = sorted({str(c.get("split")) for c in rows} - {spec["split"] for spec in SELECTION_POOLS.values()})
+    if unknown:
+        raise ValueError(f"candidates scored on unknown split(s) {unknown}")
+    missing = missing_selection_candidates(rows, expected_seeds)
+    if missing:
+        shown = ", ".join(missing[:10]) + (f" and {len(missing) - 10} more" if len(missing) > 10 else "")
+        raise SelectionGateError(f"refusing to seal selection.json: {len(missing)} registered validation candidate(s) "
+                                 f"absent ({shown})")
+    pools = {name: _select_pool(name, rows, expected_seeds) for name in SELECTION_POOLS}
     if protocol is not None:
         verify_sealed(protocol, "protocol_sha256", "protocol")
     selection = seal(
         {
             "schema_version": SCHEMA_VERSION,
             "rule": SELECTION_RULE,
+            "table_rule": TABLE_SELECTION_RULE,
             "statistics_seed": STATISTICS_SEED,
-            "principal": principal[0],
-            "table_threshold": tables[0] if tables else None,
-            "principal_ranking": principal,
-            "table_threshold_ranking": tables,
+            **pools,
             "protocol_sha256": None if protocol is None else protocol["protocol_sha256"],
         },
         "selection_sha256",
     )
     write_json_immutable(out_path, selection)
     return selection
+
+
+def selection_pool(selection: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    """One selection (``original`` or ``long``). A ``selection.json`` written under
+    protocol 1.0.0 holds a single selection at the top level, which is ``original``."""
+    if name not in SELECTION_POOLS:
+        raise KeyError(f"unknown selection {name!r}; expected one of {sorted(SELECTION_POOLS)}")
+    if "original" in selection:
+        return selection[name]
+    if name == "original" and "principal" in selection:
+        return selection
+    raise KeyError(f"selection.json has no {name!r} selection")
+
+
+def selected_config_ids(selection: Mapping[str, Any]) -> list[str]:
+    """Config ids chosen by any selection in ``selection.json`` (sorted, unique); these
+    receive the full evaluation plan."""
+    names = list(SELECTION_POOLS) if "original" in selection else ["original"]
+    out = set()
+    for pool in (selection_pool(selection, name) for name in names):
+        for key in ("principal", *LONG_REPORTED_FAMILIES):
+            entry = pool.get(key)
+            if entry:
+                out.add(entry["config_id"])
+    return sorted(out)
 
 
 # ---------------------------------------------------------------------------
@@ -697,6 +854,17 @@ def _reject_for_suites(method_id: str) -> None:
         raise ValueError("sediment_shuffle_evidence is evaluated on natural streams only")
     if method_id == "chance":
         raise ValueError("chance is an analytical reference; report 1/V for diagnostic suites")
+
+
+def _check_suite_streams(ctx: EvalContext, episodes: Iterable[EpisodeData], suite: str) -> None:
+    """Every stream of a diagnostic suite must belong to ``ctx.split`` and
+    ``ctx.environment``; checked before any inference."""
+    for ep in episodes:
+        if ep.split != ctx.split or ep.env_name != ctx.environment:
+            raise ValueError(
+                f"{suite}: {ep.episode_id} is ({ep.split!r}, {ep.env_name!r}), "
+                f"the context is ({ctx.split!r}, {ctx.environment!r})"
+            )
 
 
 def _probe_scores(out: OnlineOutput, b: int, probes: Sequence[int], episode: EpisodeData, expected_target: int, method_id: str) -> tuple[np.ndarray, QueryScores]:
@@ -757,6 +925,7 @@ def evaluate_paired_prefix_suite(
     check_split_access(ctx.split, ctx.run_dir)
     _check_model(model, method_id)
     _reject_for_suites(method_id)
+    _check_suite_streams(ctx, (ep for c in cases for ep in (c.permanent, c.temporary)), "paired_prefix")
     rctx = ctx.records(method_id, config_id, seed)
     result = EvalResult()
     pooled: dict[tuple[int, int, str, str], list[float]] = defaultdict(lambda: [0.0, 0])
@@ -840,6 +1009,7 @@ def evaluate_targeted_suite(
     check_split_access(ctx.split, ctx.run_dir)
     _check_model(model, method_id)
     _reject_for_suites(method_id)
+    _check_suite_streams(ctx, (ep for c in cases for ep in (c.permanent, c.temporary)), "targeted")
     rctx = ctx.records(method_id, config_id, seed)
     result = EvalResult()
     retention: dict[tuple[int, int], list[float]] = defaultdict(list)
@@ -998,6 +1168,7 @@ def evaluate_idle_gap_suite(
     check_split_access(ctx.split, ctx.run_dir)
     _check_model(model, method_id)
     _reject_for_suites(method_id)
+    _check_suite_streams(ctx, (e.episode for e in episodes), "idle_gap")
     rctx = ctx.records(method_id, config_id, seed)
     result = EvalResult()
     cells: dict[tuple[str, int, bool], dict[str, list[np.ndarray]]] = defaultdict(lambda: defaultdict(list))

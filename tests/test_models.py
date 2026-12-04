@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 
 import pytest
@@ -9,21 +10,33 @@ import torch
 
 from sediment.data import EventKind, PublicEventBatch, collate_episodes, generate_episode
 from sediment.models import (
+    AMENDMENT_METHODS,
     EVAL_INTERVENTIONS,
     GRIDS,
     LEARNED_METHODS,
     MODEL_ROSTER,
     ONLINE_METHODS,
+    ORIGINAL_GRIDS,
+    ORIGINAL_PRINCIPAL_FAMILIES,
     PRINCIPAL_BASELINE_FAMILIES,
     build_model,
     config_id,
     make_intervention,
+    protocol_roster,
     select_view,
 )
 from sediment.models.baselines import ChanceReference, GatedDeltaSingleMemory, OracleBaseline
 from sediment.models.delta import read
-from sediment.models.gates import THRESHOLD_TOL, LearnedGateMLP, ThresholdGate, logit
-from sediment.models.memory import EventStep
+from sediment.models.gates import (
+    THRESHOLD_TOL,
+    LearnedGateMLP,
+    NoveltyGate,
+    ThresholdGate,
+    TwoPathGate,
+    TwoPathMLP,
+    logit,
+)
+from sediment.models.memory import EventStep, TwoPathMemory
 
 OBS, QC, QS, PAD = (int(k) for k in EventKind)
 DUAL_METHODS = tuple(m for m in ONLINE_METHODS if MODEL_ROSTER[m].family == "dual_bank")
@@ -53,23 +66,59 @@ def _run(model, col, state=None, diagnostics="none"):
 # ---------------------------------------------------------------------------
 
 
+ORIGINAL_LEARNED = {"sediment", "dual_instant", "sediment_no_slow_features", "sediment_reset_trace", "dual_trainable_constant", "gated_delta_single"}
+TWO_PATH_LEARNED = {"sediment_twopath", "sediment_twopath_nomix", "sediment_twopath_nofeat", "sediment_twopath_noevid"}
+
+
 def test_registry_grids_and_roster():
-    assert PRINCIPAL_BASELINE_FAMILIES == ("dual_fixed", "dual_surprise", "dual_evidence", "dual_threshold", "dual_trainable_constant")
-    assert {k: len(v) for k, v in GRIDS.items()} == {
+    # Protocol 1.0.0 (the ``original`` selection uses exactly these).
+    assert ORIGINAL_PRINCIPAL_FAMILIES == ("dual_fixed", "dual_surprise", "dual_evidence", "dual_threshold", "dual_trainable_constant")
+    assert {k: len(v) for k, v in ORIGINAL_GRIDS.items()} == {
         "dual_fixed": 5, "dual_surprise": 12, "dual_evidence": 8, "dual_threshold": 4, "table_threshold": 8,
     }
-    assert [g["c"] for g in GRIDS["dual_fixed"]] == [0.03, 0.1, 0.25, 0.5, 1.0]
+    assert [g["c"] for g in ORIGINAL_GRIDS["dual_fixed"]] == [0.03, 0.1, 0.25, 0.5, 1.0]
+    # Protocol 1.1.0 (amendment sections 2.3 and 4).
+    assert PRINCIPAL_BASELINE_FAMILIES == (*ORIGINAL_PRINCIPAL_FAMILIES, "dual_novelty")
+    assert {k: len(v) for k, v in GRIDS.items()} == {
+        "dual_fixed": 7, "dual_surprise": 12, "dual_evidence": 8, "dual_threshold": 4, "dual_novelty": 30,
+        "table_threshold": 8, "table_refute": 5, "dual_twopath_rule": 4,
+    }
+    assert [g["c"] for g in GRIDS["dual_fixed"]] == [0.03, 0.05, 0.07, 0.1, 0.25, 0.5, 1.0]
     assert {(g["c0"], g["b"]) for g in GRIDS["dual_surprise"]} == {(c, b) for c in (0.1, 0.25, 0.5) for b in (-8, -2, 2, 8)}
     assert {(g["h"], g["a"]) for g in GRIDS["dual_evidence"]} == {(h, a) for h in (1.5, 2.5, 4.5, 8.5) for a in (1, 4)}
     assert [g["h"] for g in GRIDS["table_threshold"]] == [1, 2, 3, 4, 6, 8, 12, 16]
-    assert set(LEARNED_METHODS) == {"sediment", "dual_instant", "sediment_no_slow_features", "sediment_reset_trace", "dual_trainable_constant", "gated_delta_single"}
+    assert {(g["g_hi"], g["g_lo"]) for g in GRIDS["dual_novelty"]} == {
+        (hi, lo) for hi in (0.1, 0.15, 0.2, 0.25, 0.35, 0.5) for lo in (0.01, 0.02, 0.03, 0.05, 0.08)
+    }
+    assert [g["h"] for g in GRIDS["table_refute"]] == [7, 8, 9, 10, 12]
+    assert [g["h"] for g in GRIDS["dual_twopath_rule"]] == [7, 8, 9, 10]
+    for family, grid in ORIGINAL_GRIDS.items():
+        assert all(g in GRIDS[family] for g in grid), family
+    assert set(LEARNED_METHODS) == ORIGINAL_LEARNED | TWO_PATH_LEARNED
     assert set(EVAL_INTERVENTIONS) == {"sediment_shuffle_evidence", "sediment_mean_write_matched"}
-    assert len(ONLINE_METHODS) == 17
+    assert len(ONLINE_METHODS) == 24
+    for m in TWO_PATH_LEARNED | {"dual_novelty", "dual_twopath_rule"}:
+        spec = MODEL_ROSTER[m]
+        assert spec.family == "dual_bank" and spec.state_matched and spec.input_view == "neural" and spec.probabilistic
+    spec = MODEL_ROSTER["table_refute"]
+    assert (spec.family, spec.input_view, spec.probabilistic, spec.params) == ("symbolic", "symbolic", False, ("h",))
     assert config_id("dual_surprise", {"c0": 0.1, "b": -8}) == "dual_surprise__b=-8__c0=0.1"
     assert config_id("dual_fixed", {"c": 1.0}) == "dual_fixed__c=1"
+    assert config_id("dual_novelty", {"g_hi": 0.15, "g_lo": 0.02}) == "dual_novelty__g_hi=0.15__g_lo=0.02"
     assert config_id("sediment") == "sediment"
     ids = [config_id(m, g) for m, grid in GRIDS.items() for g in grid]
     assert len(ids) == len(set(ids))
+
+
+def test_protocol_rosters():
+    current, original = protocol_roster("1.1.0"), protocol_roster("1.0.0")
+    assert set(current.learned) == ORIGINAL_LEARNED | TWO_PATH_LEARNED
+    assert set(original.learned) == ORIGINAL_LEARNED
+    assert not set(AMENDMENT_METHODS) & set(original.methods)
+    assert original.grids == ORIGINAL_GRIDS and original.principal_families == ORIGINAL_PRINCIPAL_FAMILIES
+    assert current.grids == GRIDS and current.principal_families == PRINCIPAL_BASELINE_FAMILIES
+    with pytest.raises(KeyError):
+        protocol_roster("0.9.0")
 
 
 def test_build_model_validation(id_env):
@@ -117,6 +166,8 @@ def test_learned_gate_initialization(id_env, model_factory):
         ("dual_trainable_constant", 1), ("gated_delta_single", 194), ("dual_fixed", 0), ("dual_surprise", 0),
         ("dual_evidence", 0), ("dual_threshold", 0), ("delta_single", 0), ("delta_wide", 0), ("table_threshold", 0),
         ("bayes_known_exact", 0), ("sediment_shuffle_evidence", 289), ("sediment_mean_write_matched", 0),
+        ("sediment_twopath", 354), ("sediment_twopath_nomix", 321), ("sediment_twopath_nofeat", 354),
+        ("sediment_twopath_noevid", 354), ("dual_novelty", 0), ("dual_twopath_rule", 0), ("table_refute", 0),
     ],
 )
 def test_parameter_counts(id_env, model_factory, method, count):
@@ -483,6 +534,9 @@ def test_delta_single_exact_recall_on_orthogonal_keys(orth_env, model_factory):
         ("dual_instant", 8448, 256), ("sediment_reset_trace", 8448, 256), ("sediment_mean_write_matched", 8448, 256),
         ("delta_single", 4096, 0), ("gated_delta_single", 4096, 0), ("delta_wide", 8192, 0),
         ("table_threshold", 416, 0), ("bayes_known_exact", 528_384, 0), ("bayes_known_smoothed", 528_384, 0),
+        ("sediment_twopath", 8448, 0), ("sediment_twopath_nomix", 8448, 0), ("sediment_twopath_nofeat", 8448, 0),
+        ("sediment_twopath_noevid", 8448, 256), ("dual_novelty", 8448, 256), ("dual_twopath_rule", 8448, 0),
+        ("table_refute", 416, 0),
     ],
 )
 def test_persistent_byte_accounting(id_env, model_factory, method, allocated, unused):
@@ -495,7 +549,7 @@ def test_persistent_byte_accounting(id_env, model_factory, method, allocated, un
         assert 2 * 16 * 64 + 64 == 2112 and allocated == 2112 * 4
         assert state.F.dtype == state.S.dtype == state.E.dtype == torch.float32
         assert state.unused == (frozenset({"E"}) if unused else frozenset())
-    if method == "table_threshold":
+    if method in ("table_threshold", "table_refute"):
         assert model.logical_bytes_per_stream() == 13 * 32
     report = state.byte_report()
     assert report["allocated_bytes_per_stream"] == allocated
@@ -620,3 +674,198 @@ def test_cross_method_load_preserves_feature_mask(id_env, model_factory):
     assert torch.equal(no_slow.gate.feature_mask, torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]))
     assert not inst.gate.reads_evidence
 
+
+
+# ---------------------------------------------------------------------------
+# Amendment 1.1.0: two-path memory, two-path gates, hand rules, table_refute
+# ---------------------------------------------------------------------------
+
+
+class _ZeroMixGate(TwoPathGate):
+    """Two-path gate that applies a registered 7-feature gate and fixes ``a = 0``."""
+
+    def __init__(self, gate) -> None:
+        super().__init__()
+        self.inner = gate
+        self.reads_evidence = gate.reads_evidence
+
+    def forward(self, z, r_new):
+        g = self.inner(z[:, :7], r_new)
+        return g, torch.zeros_like(g)
+
+
+def test_two_path_with_zero_mix_is_bit_identical_to_dual_bank(id_env, id_batch, model_factory):
+    sed = _trained_like_sediment(id_env, model_factory)
+    two = TwoPathMemory("sediment_twopath", _ZeroMixGate(copy.deepcopy(sed.gate)), V=id_env.V, d_k=id_env.d_k)
+    a_logits, a_state, a_diag = _run(sed, id_batch, diagnostics="full")
+    b_logits, b_state, b_diag = _run(two, id_batch, diagnostics="full")
+    assert torch.equal(a_logits, b_logits)
+    assert a_state.equal(b_state)
+    assert torch.equal(a_diag["gate"], b_diag["gate"]) and torch.equal(a_diag["z"], b_diag["z"][..., :7])
+    assert torch.all(b_diag["mix"] == 0)
+    # Under autograd too: the same loss and the same gradient of the shared gate.
+    col = collate_episodes(_episodes(id_env, 300, 2, seed=21))
+    qs = col.kind == QS
+    grads = []
+    for model in (sed, two):
+        model.zero_grad(set_to_none=True)
+        logits, _, _ = model(col.public_neural)
+        torch.nn.functional.cross_entropy(logits[qs], col.private.target[qs]).backward()
+        gate = model.gate if model is sed else model.gate.inner
+        grads.append([p.grad.clone() for p in gate.parameters()])
+    assert all(torch.equal(x, y) for x, y in zip(*grads))
+
+
+def test_two_path_gate_shapes_init_and_masks(id_env, model_factory):
+    m = model_factory("sediment_twopath", id_env)
+    gate = m.gate
+    assert isinstance(m, TwoPathMemory) and isinstance(gate, TwoPathMLP)
+    assert [type(x).__name__ for x in gate.net] == ["Linear", "SiLU", "Linear"]
+    assert gate.net[0].weight.shape == (32, 8) and gate.net[2].weight.shape == (2, 32)
+    assert gate.net[2].bias.detach().tolist() == pytest.approx([logit(0.25), logit(0.05)])
+    assert float(gate.net[2].weight.detach().std()) < 0.03
+    g, a = gate(torch.rand(64, 8), torch.ones(64, 1))
+    assert g.shape == a.shape == (64, 1)
+    assert torch.allclose(g, torch.full_like(g, 0.25), atol=0.02) and torch.allclose(a, torch.full_like(a, 0.05), atol=0.01)
+    assert gate.feature_mask.tolist() == [1] * 8 and gate.reads_evidence and m.summary_keys == ("gate", "mix")
+
+    nomix = model_factory("sediment_twopath_nomix", id_env).gate
+    assert nomix.net[2].weight.shape == (1, 32) and nomix.net[2].bias.detach().tolist() == pytest.approx([logit(0.25)])
+    g, a = nomix(torch.rand(16, 8), torch.ones(16, 1))
+    assert torch.all(a == 0) and nomix.feature_mask.tolist() == [1] * 8
+    assert model_factory("sediment_twopath_nofeat", id_env).gate.feature_mask.tolist() == [1, 1, 1, 1, 1, 1, 1, 0]
+    noevid = model_factory("sediment_twopath_noevid", id_env)
+    assert noevid.gate.feature_mask.tolist() == [1, 1, 1, 1, 0, 1, 1, 1] and not noevid.gate.reads_evidence
+    assert noevid.initial_state(1).unused == frozenset({"E"})
+    # The masks are not checkpoint state: loading the full model's weights keeps them.
+    noevid.load_state_dict(m.state_dict())
+    assert noevid.gate.feature_mask.tolist() == [1, 1, 1, 1, 0, 1, 1, 1]
+    with pytest.raises(TypeError):
+        TwoPathMemory("x", LearnedGateMLP(), V=16, d_k=64)
+
+
+def test_two_path_feature_and_gradients(id_env, model_factory):
+    model = model_factory("sediment_twopath", id_env)
+    col = collate_episodes(_episodes(id_env, 300, 2, seed=22))
+    _, _, diag = _run(model, col, diagnostics="full")
+    obs = diag["observe"]
+    z = diag["z"]
+    assert z.shape == (2, 300, 8) and float(z[obs].min()) >= 0 and float(z[obs].max()) <= 1
+    assert float(z[obs][:, 7].max()) > 0.5  # the previous fast winner often equals the slow winner
+    assert torch.all((diag["mix"][obs] > 0) & (diag["mix"][obs] < 1))
+    # Both outputs receive a gradient from the stable-query loss (s stays in autograd).
+    logits, _, _ = model(col.public_neural)
+    qs = col.kind == QS
+    torch.nn.functional.cross_entropy(logits[qs], col.private.target[qs]).backward()
+    bias_grad = model.gate.net[2].bias.grad
+    assert torch.isfinite(bias_grad).all() and float(bias_grad[0].abs()) > 0 and float(bias_grad[1].abs()) > 0
+
+
+def test_novelty_gate():
+    gate = NoveltyGate(0.35, 0.03)
+    z = torch.zeros(4, 7)
+    z[:, 0] = torch.tensor([0.0, 0.49, 0.5, 1.0])
+    assert gate(z, torch.ones(4, 1))[:, 0].tolist() == pytest.approx([0.35, 0.35, 0.03, 0.03])
+    assert not gate.reads_evidence
+    with pytest.raises(ValueError):
+        NoveltyGate(1.5, 0.03)
+
+
+def _one_key_stream(values, *, V=4, d_k=8, key=0):
+    """Observations of one orthonormal key, each followed by a stable query."""
+    kinds, vals = [], []
+    for v in values:
+        kinds += [OBS, QS]
+        vals += [v, -1]
+    T = len(kinds)
+    k = torch.zeros(1, T, d_k)
+    k[0, :, key] = 1.0
+    return PublicEventBatch(kind=torch.tensor([kinds]), key_vector=k, value=torch.tensor([vals]))
+
+
+def test_dual_novelty_on_hand_built_events():
+    model = build_model("dual_novelty", V=4, d_k=8, params={"g_hi": 0.5, "g_lo": 0.05})
+    batch = _one_key_stream([1, 1, 2, 2])
+    _, state, diag = _run_batch(model, batch)
+    obs = diag["observe"][0]
+    # Changed value (m_f < 0.5) on the first observation and the first 2; repeats get g_lo.
+    assert diag["gate"][0][obs].tolist() == pytest.approx([0.5, 0.05, 0.5, 0.05])
+    s = state.S[0, :, 0]
+    expected = torch.zeros(4)
+    for v, g in ((1, 0.5), (1, 0.05), (2, 0.5), (2, 0.05)):
+        expected = expected + g * (torch.nn.functional.one_hot(torch.tensor(v), 4).float() - expected)
+    assert torch.allclose(s, expected, atol=1e-6)
+
+
+def _run_batch(model, batch):
+    with torch.no_grad():
+        return model(batch, diagnostics="full")
+
+
+def test_dual_twopath_rule_on_hand_built_events():
+    """A (cold) A A, B (temporary: hold), C (commit the previous value B), C C (hold
+    below h), C (run reaches h = 4: commit C), A (differs from both; previous C is the
+    slow winner: hold)."""
+    model = build_model("dual_twopath_rule", V=4, d_k=8, params={"h": 4})
+    A, B, C = 1, 2, 3
+    values = [A, A, A, B, C, C, C, C, A]
+    logits, _, diag = _run_batch(model, _one_key_stream(values))
+    obs = diag["observe"][0]
+    gate, mix = diag["gate"][0][obs].tolist(), diag["mix"][0][obs].tolist()
+    assert gate == [1, 1, 1, 0, 1, 0, 0, 1, 0]
+    assert mix == [0, 0, 0, 0, 1, 0, 0, 0, 0]
+    stable = logits[0][~obs].argmax(-1).tolist()  # stable query after each observation
+    assert stable == [A, A, A, A, B, B, B, C, C]
+    assert torch.allclose(diag["z"][0][obs][:, 7], torch.tensor([0, 1, 1, 1, 0, 0, 0, 0, 1.0]))
+
+
+def _refute_reference(kind, key, value, h, K):
+    """Pure-Python three-rule policy on exact keys: stable predictions at QS rows."""
+    last, run, stable = [-1] * K, [0] * K, [-1] * K
+    out = []
+    for t in range(len(kind)):
+        i = int(key[t])
+        if kind[t] == OBS:
+            y = int(value[t])
+            prev, top = last[i], stable[i]
+            run[i] = run[i] + 1 if prev == y else 1
+            last[i] = y
+            if top < 0:
+                stable[i] = y
+            elif y == top:
+                pass
+            elif prev != y:
+                if prev != top:
+                    stable[i] = prev
+            elif run[i] >= h:
+                stable[i] = y
+        elif kind[t] == QS:
+            out.append(stable[i])
+    return out
+
+
+@pytest.mark.parametrize("h", [7, 9, 12])
+def test_table_refute_matches_reference(id_env, model_factory, h):
+    eps = _episodes(id_env, 3000, 2, seed=23)
+    col = collate_episodes(eps)
+    logits, _, _ = _run(model_factory("table_refute", id_env, params={"h": h}), col)
+    for b, ep in enumerate(eps):
+        ref = _refute_reference(ep.kind, ep.key_id, ep.value, h, id_env.K)
+        qs = col.kind[b] == QS
+        got = logits[b][qs]
+        known = got.max(-1).values > 0
+        pred = torch.where(known, got.argmax(-1), torch.full_like(known, -1, dtype=torch.long))
+        assert pred.tolist() == ref
+    assert any(r != t for r, t in zip(_refute_reference(eps[0].kind, eps[0].key_id, eps[0].value, h, id_env.K),
+                                      _refute_reference(eps[0].kind, eps[0].key_id, eps[0].value, 16, id_env.K)))
+
+
+@pytest.mark.parametrize("h", [7, 10])
+def test_dual_twopath_rule_matches_table_refute_on_orthogonal_keys(orth_env, model_factory, h):
+    """On orthonormal keys every rule write is exact (g = 1), so the two-path hand rule
+    and the symbolic table make the same stable prediction at every query."""
+    col = collate_episodes(_episodes(orth_env, 3000, 2, seed=24))
+    d_logits, _, _ = _run(model_factory("dual_twopath_rule", orth_env, params={"h": h}), col)
+    t_logits, _, _ = _run(model_factory("table_refute", orth_env, params={"h": h}), col)
+    qs = (col.kind == QS) & (torch.arange(col.length) >= 2 * orth_env.K)
+    assert torch.equal(d_logits[qs].argmax(-1), t_logits[qs].argmax(-1))

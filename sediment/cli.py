@@ -3,19 +3,23 @@
 Commands: ``verify``, ``profile``, ``manifest``, ``train``, ``tune``, ``run``,
 ``freeze``, ``report``. Flags beyond research.md 11:
 
-* every command: ``--log-level``;
-* commands that compute: ``--threads`` sets ``torch.set_num_threads`` (CPU-core-hour
-  accounting multiplies wall time by this thread count);
+* every command: ``--log-level``; ``--threads`` sets ``torch.set_num_threads``
+  (CPU-core-hour accounting multiplies wall time by this thread count; the thread
+  count is part of the platform fingerprint, so give ``manifest``, ``freeze``, ``run``
+  and ``report`` of one confirmatory run the same value);
 * ``profile --out``: write ``resources.json``; ``manifest --split all`` or a section
   name (``test``, ``ood/<env>``, ``diagnostic/<suite>``) or a split namespace;
 * ``train --lr``: recorded learning-rate override (validation-only sensitivity study);
 * ``run --override-cap``: run although the projected cost exceeds the cap (recorded
   in ``metadata.json``); ``--skip-ood`` / ``--skip-diagnostics``: leave those
-  conditions unexecuted (the report lists them as not executed);
+  conditions unexecuted (the report lists them as not executed; refused for a
+  confirmatory configuration; the run exits 2 because the registered plan is not
+  complete);
 * ``freeze --allow-dirty``: freeze from a dirty git tree (non-confirmatory use only).
 
 Exit codes: 0 success, 1 verification failure, 2 run finished with recorded
-failures, 3 refused (budget cap, protocol, or integrity check).
+failures or with units of the registered plan not complete, 3 refused (budget cap,
+protocol, or integrity check).
 """
 
 from __future__ import annotations
@@ -87,7 +91,7 @@ def cmd_train(args) -> int:
     config = load_experiment_config(args.config)
     res = train_unit(config, args.model, args.seed, args.out, device=args.device, lr=args.lr)
     _print_json({k: getattr(res, k) for k in ("method_id", "config_id", "seed", "steps", "batches", "best_step",
-                                               "best_val_nll", "completed", "counters", "lr", "out_dir")})
+                                               "best_val_nll", "completed", "counters", "lr", "out_dir", "provenance")})
     return EXIT_OK if res.completed else EXIT_RUN_FAILURES
 
 
@@ -108,9 +112,13 @@ def cmd_run(args) -> int:
     summary = run_experiment(load_experiment_config(args.config), args.out, opts)
     print(f"run {summary.run_id}: {summary.units_completed}/{summary.units_total} evaluation units complete, "
           f"{len(summary.units_skipped)} skipped, {summary.failures} new failures")
+    print(f"registered plan: {summary.units_registered_completed}/{summary.units_registered} units complete")
     print(f"budget: {summary.budget['projection']['cap_kind']} {summary.budget['projection']['compared_hours']:.4f} "
           f"vs cap {summary.budget['projection']['cap_hours']} (override_cap={summary.budget['override_cap']})")
-    return EXIT_OK if summary.failures == 0 and not summary.units_skipped else EXIT_RUN_FAILURES
+    cost = summary.measured_cost
+    print(f"measured cost: {cost['cap_kind']} {cost['compared_hours']:.4f} vs cap {cost['cap_hours']} "
+          f"(within_cap={cost['within_cap']}; records without a measured cost: {cost['unmeasured_records']})")
+    return EXIT_OK if summary.complete else EXIT_RUN_FAILURES
 
 
 def cmd_freeze(args) -> int:
@@ -144,7 +152,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--config", required=True, help="experiment YAML (environments.yaml beside it)")
         if device:
             p.add_argument("--device", default="auto", choices=DEVICE_CHOICES, help="auto = cuda if available, else cpu")
-            p.add_argument("--threads", type=int, default=None, help="torch CPU threads (default: torch's choice)")
+        p.add_argument("--threads", type=int, default=None,
+                       help="torch CPU threads (default: torch's choice); part of the platform fingerprint")
         p.set_defaults(func=fn)
         return p
 

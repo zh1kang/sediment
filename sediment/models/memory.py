@@ -28,8 +28,8 @@ from torch import Tensor, nn
 
 from sediment.data.events import EventKind, PublicEventBatch
 from sediment.models.delta import delta_write
-from sediment.models.evidence import R_DEFAULT, compute_evidence
-from sediment.models.gates import Gate, ShuffleEvidenceContext
+from sediment.models.evidence import R_DEFAULT, compute_evidence, two_path_features
+from sediment.models.gates import Gate, ShuffleEvidenceContext, TwoPathGate
 from sediment.models.state import MemoryState
 
 TAU = 8.0
@@ -288,5 +288,66 @@ class DualBankMemory(OnlineMemory):
                 "gate": g.detach()[:, 0],
                 "r_new": ev.r_new[:, 0],
                 "z": z_gate.detach(),
+            }
+        return logits, next_state, diag
+
+
+class TwoPathMemory(DualBankMemory):
+    """Two-path consolidation (amendment 1.1.0, section 2.1).
+
+    Same ``F``/``S``/``E`` state, ``F``/``E`` recurrence and query reads as
+    ``DualBankMemory``. The gate reads ``z: [B, 8]`` (the 7 registered features and
+    ``clip(<f_old, s>, 0, 1)``, with ``f_old`` the fast read before the write) and
+    returns ``(g, a)``; the slow write is
+    ``S <- S + g ((1 - a) v + a f_old - S k) k^T``. With ``a = 0`` every step is
+    bit-for-bit the ``DualBankMemory`` step with the same ``g``. ``f_old`` carries no
+    gradient (``F`` has no trainable parameters); ``s`` stays in autograd.
+    """
+
+    summary_keys = ("gate", "mix")
+
+    def __init__(
+        self,
+        method_id: str,
+        gate: TwoPathGate,
+        *,
+        V: int,
+        d_k: int,
+        R: int = R_DEFAULT,
+        tau: float = TAU,
+        state_dtype: torch.dtype = torch.float32,
+    ) -> None:
+        if not isinstance(gate, TwoPathGate):
+            raise TypeError("TwoPathMemory needs a TwoPathGate")
+        super().__init__(method_id, gate, V=V, d_k=d_k, R=R, tau=tau, state_dtype=state_dtype)
+
+    def step(self, event: EventStep, state: MemoryState, *, diagnostics: str = "none") -> tuple[Tensor, MemoryState, dict[str, Tensor]]:
+        self.check_event(event)
+        F, S, E = state.F, state.S, state.E
+        observe, v = safe_one_hot(event.kind, event.value, self.num_values, S.dtype)
+        k = event.key_vector.to(S.dtype)
+
+        ev = compute_evidence(F, S, E, k, v, R=self.R, reset_trace=self.reset_trace)
+        z = two_path_features(ev)
+        g, a = self.gate(z, ev.r_new)
+        target = (1 - a) * v + a * ev.f
+
+        mask = observe[:, None, None]
+        with torch.no_grad():
+            ones = torch.ones_like(ev.r_new)
+            F_next = torch.where(mask, delta_write(F, k, v, ones), F)
+            E_next = torch.where(mask, delta_write(E, k, ev.r_new / self.R, ones), E)
+        S_next = torch.where(mask, delta_write(S, k, target, g), S)
+
+        logits = query_logits(event.kind, self.tau * ev.f, self.tau * ev.s)
+        next_state = state.replace(F=F_next, S=S_next, E=E_next)
+        diag: dict[str, Tensor] = {}
+        if diagnostics != "none":
+            diag = {
+                "observe": observe,
+                "gate": g.detach()[:, 0],
+                "mix": a.detach()[:, 0],
+                "r_new": ev.r_new[:, 0],
+                "z": z.detach(),
             }
         return logits, next_state, diag

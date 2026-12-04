@@ -3,7 +3,8 @@
 # contains at least one QUERY_CURRENT and one QUERY_STABLE (verified by tests).
 schema_version: "1.0.0"
 name: smoke
-protocol_version: "1.0.0"
+protocol_version: "1.1.0"
+amendment: amendments/1.1.0.md
 master_seed: 20261203
 environment: smoke
 training:
@@ -21,6 +22,8 @@ training:
 evaluation:
   validation_episodes: 4
   validation_length: 64
+  validation_long_episodes: 2
+  validation_long_length: 256
   split: pilot_eval
   episodes: 4
   horizons: [64, 128]

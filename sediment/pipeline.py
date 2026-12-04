@@ -10,7 +10,7 @@ Run directory layout (FINAL_PLAN.md 7.3)::
     <run>/selection.json           sealed baseline selection, written before test access
     <run>/resources.json           profile, budget check, byte counts, measured timings
     <run>/failures.jsonl           structured failures (never zero-scored)
-    <run>/baselines/tuning.json    validation scores of every deterministic grid config
+    <run>/baselines/tuning.json    validation and validation_long scores of every deterministic grid config
     <run>/models/<method>/<config>/seed_<seed>/   checkpoints, train/validation logs, .done
     <run>/eval_episode_metrics.jsonl, eval_stratum_metrics.jsonl, gate_summary.jsonl
     <run>/eval_progress.jsonl      one line per completed evaluation unit
@@ -45,7 +45,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from sediment import PROTOCOL_VERSION, SCHEMA_VERSION
+from sediment import ORIGINAL_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION
 from sediment.config import ExperimentConfig, load_resolved_config, resolved_config_yaml
 from sediment.data.events import EpisodeData, EventKind, collate_episodes
 from sediment.data.generator import (
@@ -68,6 +68,7 @@ from sediment.evaluate import (
     MEAN_WRITE_METHOD,
     PROTOCOL_FILE,
     SELECTION_FILE,
+    SELECTION_POOLS,
     SELECTION_RULE,
     SHUFFLE_METHOD,
     STRATUM_METRICS_FILE,
@@ -80,9 +81,12 @@ from sediment.evaluate import (
     evaluate_natural_episodes,
     evaluate_paired_prefix_suite,
     evaluate_targeted_suite,
+    rank_candidates,
     record_failure,
     seal,
     select_baselines_from_validation,
+    selected_config_ids,
+    is_protected_split,
     validation_candidate,
     verify_sealed,
 )
@@ -96,12 +100,12 @@ from sediment.io import (
 )
 from sediment.metrics import CORE_QUERY_METRICS, QUERY_METRICS
 from sediment.models import (
-    EVAL_INTERVENTIONS,
-    GRIDS,
-    LEARNED_METHODS,
     MODEL_ROSTER,
-    PRINCIPAL_BASELINE_FAMILIES,
+    ORIGINAL_GRIDS,
+    ORIGINAL_PRINCIPAL_FAMILIES,
+    ProtocolRoster,
     build_model_for_env,
+    protocol_roster,
 )
 from sediment.models import (
     config_id as make_config_id,
@@ -110,23 +114,29 @@ from sediment.models.baselines import ChanceReference, OracleBaseline
 from sediment.models.bayes import ID_PRIOR, ZeroSupportError
 from sediment.rng import STATISTICS_SEED
 from sediment.statistics import (
+    EQUIVALENCE_MARGIN_PP,
     H1_THRESHOLD_PP,
     H2_DELAY_MARGIN,
     H2_RETENTION_THRESHOLD_PP,
+    H3_MIN_EFFECT_PP,
+    H4_FINAL_QUARTER_HORIZONS,
     N_BOOT,
 )
 from sediment.train import (
     DONE_SENTINEL,
     TRAIN_METRICS,
+    VALIDATION_LONG_SPLIT,
     VALIDATION_METRICS,
+    VALIDATION_SPLIT,
     TrainResult,
     episodes_hash,
-    evaluate_validation,
+    final_quarter_window,
     learned_config_id,
     load_trained_model,
     resolve_device,
     train_model,
     validation_episodes,
+    validation_long_episodes,
 )
 
 logger = logging.getLogger(__name__)
@@ -147,10 +157,6 @@ SUITE_SECTIONS = {
     "targeted": "diagnostic/targeted",
     "idle_gap": "diagnostic/idle_gap",
 }
-TUNED_FAMILIES: tuple[str, ...] = tuple(GRIDS)
-# Every principal-family grid configuration is also evaluated on the targeted suite:
-# it traces the temporary-retention vs adaptation-delay trade-off (research.md 9, H2).
-TRADEOFF_FAMILIES: tuple[str, ...] = tuple(f for f in PRINCIPAL_BASELINE_FAMILIES if f in GRIDS)
 NUMERIC_TOLERANCE = {"float32": {"atol": 1e-5, "rtol": 1e-5}, "float64": {"atol": 1e-12, "rtol": 0.0}}
 SUITE_BATCH = {"paired_prefix": 128, "targeted": 128, "idle_gap": 64}
 
@@ -291,6 +297,25 @@ def ensure_manifest(run_dir: Path, config: ExperimentConfig) -> dict[str, Any]:
     return manifest
 
 
+def roster_for(config: ExperimentConfig) -> ProtocolRoster:
+    """Methods, grids and principal families registered under the config's protocol."""
+    return protocol_roster(config.protocol_version)
+
+
+def tradeoff_families(roster: ProtocolRoster) -> tuple[str, ...]:
+    """Principal families with a grid: every grid configuration is also evaluated on
+    the targeted suite to trace the temporary-retention vs adaptation-delay trade-off
+    (research.md 9, H2)."""
+    return tuple(f for f in roster.principal_families if f in roster.grids)
+
+
+def require_current_protocol(config: ExperimentConfig, action: str) -> None:
+    """Runs, tuning and freezes use the protocol this code implements; configurations of
+    earlier protocols load only so that their existing runs can be reported."""
+    if config.protocol_version != PROTOCOL_VERSION:
+        raise ProtocolError(f"{action} needs protocol {PROTOCOL_VERSION}; the configuration is protocol {config.protocol_version}")
+
+
 def section(manifest: Mapping[str, Any], name: str) -> dict[str, Any]:
     for s in manifest["sections"]:
         if s["name"] == name:
@@ -376,10 +401,13 @@ def train_unit(
     A unit with a valid ``.done`` returns its recorded result; a unit with ``last.pt``
     resumes from that batch boundary. A unit interrupted before its first completed
     batch holds only deterministic partial outputs; they are removed and training
-    restarts from the initial state.
+    restarts from the initial state. The git commit and dirty flag of the repository
+    are recorded in the ``.done`` provenance.
     """
     out_dir = Path(out_dir)
-    kw = dict(device=device, lr=lr, val_episodes=val_episodes)
+    git = git_state()
+    kw = dict(device=device, lr=lr, val_episodes=val_episodes,
+              source={"git_commit": git["git_commit"], "git_dirty": git["git_dirty"]})
     if (out_dir / DONE_SENTINEL).exists():
         return train_model(config, method_id, seed, out_dir, **kw)
     last = out_dir / "checkpoints" / "last.pt"
@@ -392,6 +420,19 @@ def train_unit(
         for p in partial:
             p.unlink()
     return train_model(config, method_id, seed, out_dir, **kw)
+
+
+def check_reusable_training(unit_dir: Path, git: Mapping[str, Any]) -> None:
+    """A confirmatory run reuses a completed training unit only if its ``.done``
+    provenance names the current git commit and dirty flag."""
+    prov = read_json(unit_dir / DONE_SENTINEL).get("provenance")
+    if not prov:
+        raise ProtocolError(f"{unit_dir}: the completed training unit records no provenance; a confirmatory run does not "
+                            "reuse it (remove the unit to retrain it)")
+    differs = {k: (prov.get(k), git[k]) for k in ("git_commit", "git_dirty") if prov.get(k) != git[k]}
+    if differs:
+        raise ProtocolError(f"{unit_dir}: the completed training unit was trained on another code state {differs} "
+                            "(recorded, current); a confirmatory run does not reuse it")
 
 
 def _train_result_record(res: TrainResult, wall_s: float, device: torch.device) -> dict[str, Any]:
@@ -407,7 +448,59 @@ def _train_result_record(res: TrainResult, wall_s: float, device: torch.device) 
         "lr": res.lr,
         "wall_s": wall_s,
         "device": str(device),
+        "torch_threads": torch.get_num_threads(),
+        "provenance": res.provenance,
         **res.counters,
+    }
+
+
+def _reused_training_record(res: TrainResult) -> dict[str, Any]:
+    """A completed unit this run did not train: the cost recorded in its ``.done``."""
+    prov = res.provenance
+    return {"method_id": res.method_id, "config_id": res.config_id, "seed": res.seed, "completed": res.completed,
+            "reused": True, "wall_s": prov.get("wall_s"), "device": prov.get("device"),
+            "torch_threads": prov.get("torch_threads"), "provenance": prov}
+
+
+def measured_cost(config: ExperimentConfig, resources: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
+    """Measured cost of a run directory from ``resources.json``: training units (trained
+    by this run or reused with their recorded cost), tuning, and evaluation units, each
+    as wall time times its torch thread count (CPU) or wall time (CUDA), against the cap
+    of the run device. A completed training unit counts the wall time of its ``.done``
+    provenance, which sums every invocation of a resumed unit. Records without a wall
+    time or thread count are counted under ``unmeasured_records`` and left out of the
+    totals."""
+    parts = {
+        "training": list(resources.get("training", {}).values()),
+        "tuning": [resources["tuning"]] if "tuning" in resources else [],
+        "evaluation": list(resources.get("eval_units", {}).values()),
+    }
+    cpu = {name: 0.0 for name in parts}
+    gpu = {name: 0.0 for name in parts}
+    unmeasured = {name: 0 for name in parts}
+    for name, records in parts.items():
+        for r in records:
+            prov = r.get("provenance") or {}
+            wall = prov["wall_s"] if prov.get("wall_s") is not None else r.get("wall_s")
+            if wall is None or r.get("torch_threads") is None or r.get("device") is None:
+                unmeasured[name] += 1
+            elif str(r["device"]).startswith("cuda"):
+                gpu[name] += wall / 3600.0
+            else:
+                cpu[name] += wall * r["torch_threads"] / 3600.0
+    on_gpu = device.type == "cuda"
+    cap_kind = "gpu_device_hours" if on_gpu else "cpu_core_hours"
+    cap = config.budget.gpu_hours_cap if on_gpu else config.budget.cpu_core_hours_cap
+    compared = sum(gpu.values()) if on_gpu else sum(cpu.values())
+    return {
+        "cpu_core_hours": {**cpu, "total": sum(cpu.values())},
+        "gpu_device_hours": {**gpu, "total": sum(gpu.values())},
+        "unmeasured_records": unmeasured,
+        "cap_kind": cap_kind,
+        "cap_hours": cap,
+        "compared_hours": compared,
+        "within_cap": compared <= cap,
+        "measured_utc": utc_now(),
     }
 
 
@@ -427,6 +520,19 @@ def _verify_episodes(episodes: Sequence[EpisodeData], manifest_section: Mapping[
             raise ManifestError(f"{ep.episode_id}: stream does not match the manifest")
 
 
+def validation_sets(config: ExperimentConfig, manifest: Mapping[str, Any] | None) -> list[tuple[str, list[EpisodeData], tuple[int, int] | None]]:
+    """``(split, episodes, scored window)`` of both validation sets, verified against the
+    manifest when given: ``validation`` (whole stream) and ``validation_long`` (final
+    quarter, amendment 1.1.0 section 4)."""
+    val = validation_episodes(config)
+    long = validation_long_episodes(config)
+    if manifest is not None:
+        _verify_episodes(val, section(manifest, VALIDATION_SPLIT))
+        _verify_episodes(long, section(manifest, VALIDATION_LONG_SPLIT))
+    window = final_quarter_window(config.evaluation.validation_long_length)
+    return [(VALIDATION_SPLIT, val, None), (VALIDATION_LONG_SPLIT, long, window)]
+
+
 def tune_baselines(
     config: ExperimentConfig,
     out_dir: str | Path,
@@ -434,43 +540,44 @@ def tune_baselines(
     device: torch.device | str = "cpu",
     manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Score every deterministic grid configuration on the fixed validation streams and
-    write the immutable ``tuning.json``. Validation only: no test, OOD, or diagnostic
-    stream is generated here."""
+    """Score every deterministic grid configuration on the fixed ``validation`` streams
+    (whole stream) and on the ``validation_long`` streams (final quarter), and write the
+    immutable ``tuning.json``. Validation only: no test, OOD, or diagnostic stream is
+    generated here."""
+    require_current_protocol(config, "tune")
+    roster = roster_for(config)
     out_path = Path(out_dir) / TUNING_FILE
-    episodes = validation_episodes(config)
-    if manifest is not None:
-        _verify_episodes(episodes, section(manifest, "validation"))
-    val_hash = episodes_hash(episodes)
+    sets = validation_sets(config, manifest)
+    hashes = {split: episodes_hash(eps) for split, eps, _ in sets}
     if out_path.exists():
         tuning = read_json(out_path)
         verify_sealed(tuning, "tuning_sha256", str(out_path))
-        if tuning["config_hash"] != config.config_hash() or tuning["val_manifest_hash"] != val_hash:
+        if tuning["config_hash"] != config.config_hash() or tuning["manifest_hashes"] != hashes:
             raise ProtocolError(f"{out_path} was produced for a different configuration or validation set")
         return tuning
-    collated = collate_episodes(episodes)
     env = config.main_environment
     device = resolve_device(device)
     candidates = []
-    for family in TUNED_FAMILIES:
-        for params in GRIDS[family]:
-            model = build_model_for_env(family, env, params=params)
-            cand = validation_candidate(model, collated, method_id=family, config_id=make_config_id(family, params), seed=None, device=device)
-            candidates.append({**cand, "params": dict(params)})
-    best = {}
-    for family in TUNED_FAMILIES:
-        rows = [c for c in candidates if c["method_id"] == family]
-        if family == "table_threshold":
-            rows.sort(key=lambda c: (-c["stable_accuracy_macro"], c["config_id"]))
-        else:
-            rows.sort(key=lambda c: (-c["stable_accuracy_macro"], c["stable_nll_macro"], c["config_id"]))
-        best[family] = rows[0]["config_id"]
+    for split, episodes, window in sets:
+        collated = collate_episodes(episodes)
+        for family in roster.tuned_families:
+            for params in roster.grids[family]:
+                model = build_model_for_env(family, env, params=params)
+                cand = validation_candidate(model, collated, method_id=family, config_id=make_config_id(family, params), seed=None,
+                                            device=device, split=split, window=window)
+                candidates.append({**cand, "params": dict(params)})
+    best: dict[str, dict[str, str]] = {}
+    for split, _, _ in sets:
+        best[split] = {}
+        for family in roster.tuned_families:
+            rows = [c for c in candidates if c["method_id"] == family and c["split"] == split]
+            best[split][family] = rank_candidates(rows, probabilistic=MODEL_ROSTER[family].probabilistic)[0]["config_id"]
     tuning = seal(
         {
             "schema_version": SCHEMA_VERSION,
             "config_hash": config.config_hash(),
-            "val_manifest_hash": val_hash,
-            "split": "validation",
+            "manifest_hashes": hashes,
+            "splits": {split: {"episodes": len(eps), "window": "whole stream" if w is None else list(w)} for split, eps, w in sets},
             "rule": SELECTION_RULE,
             "candidates": candidates,
             "family_best": best,
@@ -481,12 +588,12 @@ def tune_baselines(
     return tuning
 
 
-def learned_candidates(run_dir: Path, config: ExperimentConfig, val_episodes: Sequence[EpisodeData], device: torch.device) -> list[dict[str, Any]]:
-    """Validation scores of ``dual_trainable_constant`` ``best.pt`` for every seed."""
-    collated = collate_episodes(list(val_episodes))
-    out = []
+def learned_candidates(run_dir: Path, config: ExperimentConfig, device: torch.device, *, manifest: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Scores of ``dual_trainable_constant`` ``best.pt`` for every seed on both
+    validation sets (same windows as the deterministic grids)."""
     method = "dual_trainable_constant"
     cid = learned_config_id(method, config.training)
+    models = []
     for seed in config.training.seeds:
         unit = model_dir(run_dir, method, cid, seed)
         if not (unit / DONE_SENTINEL).exists():
@@ -494,10 +601,13 @@ def learned_candidates(run_dir: Path, config: ExperimentConfig, val_episodes: Se
         path = unit / "checkpoints" / "best.pt"
         if not path.exists():
             raise RuntimeError(f"{method} seed {seed}: best.pt missing despite completion sentinel")
-        model = load_trained_model(path, method_id=method, config_id=cid, seed=seed, config=config, device=device)
-        scores = evaluate_validation(model, collated, device)
-        out.append({"method_id": method, "config_id": cid, "seed": seed,
-                    "stable_accuracy_macro": scores["stable_accuracy_macro"], "stable_nll_macro": scores["stable_nll_macro"]})
+        models.append((seed, load_trained_model(path, method_id=method, config_id=cid, seed=seed, config=config, device=device)))
+    out = []
+    for split, episodes, window in validation_sets(config, manifest):
+        collated = collate_episodes(episodes)
+        for seed, model in models:
+            out.append(validation_candidate(model, collated, method_id=method, config_id=cid, seed=seed, device=device,
+                                            split=split, window=window))
     return out
 
 
@@ -559,10 +669,13 @@ def build_eval_plan(
 ) -> list[EvalUnit]:
     """Every evaluation unit of a run.
 
+    The methods and grids are those registered under ``config.protocol_version``.
+
     * learned methods and the two ``sediment`` interventions: every seed, every natural
       section and diagnostic suite (the shuffled-evidence intervention on natural
       streams only);
-    * validation-selected grid configurations, ``delta_single``, ``delta_wide`` and
+    * grid configurations chosen by any selection (``selected_config_ids``: the union
+      of the ``original`` and ``long`` selections), ``delta_single``, ``delta_wide`` and
       ``bayes_known_smoothed``: every section and suite;
     * every other grid configuration (M10): the main test section (windows only) and,
       for the principal families, the targeted-suite aggregates (trade-off curve,
@@ -577,6 +690,8 @@ def build_eval_plan(
     and non-detail units write accuracy and NLL windows only.
     """
     ev = config.evaluation
+    roster = roster_for(config)
+    tradeoff = tradeoff_families(roster)
     selected = set(selected_config_ids)
     naturals = natural_sections(config, include_ood=include_ood, include_diagnostics=include_diagnostics)
     suites = list(SUITE_SECTIONS) if include_diagnostics else []
@@ -590,21 +705,21 @@ def build_eval_plan(
         for suite in suite_list:
             units.append(EvalUnit(suite, SUITE_SECTIONS[suite], diag_split, diag_env, method_id, cid, p, seed, detail))
 
-    for method in LEARNED_METHODS:
+    for method in roster.learned:
         cid = learned_config_id(method, config.training)
         for seed in config.training.seeds:
             add(method, cid, None, seed, sections=naturals, suite_list=suites)
-    for method in EVAL_INTERVENTIONS:
+    for method in roster.eval_interventions:
         for seed in config.training.seeds:
             add(method, make_config_id(method), None, seed, sections=naturals,
                 suite_list=[] if method == SHUFFLE_METHOD else suites)
-    for family in TUNED_FAMILIES:
-        for params in GRIDS[family]:
+    for family in roster.tuned_families:
+        for params in roster.grids[family]:
             cid = make_config_id(family, params)
             if cid in selected:
                 add(family, cid, params, None, sections=naturals, suite_list=suites)
             else:
-                add(family, cid, params, None, sections=naturals[:1], suite_list=["targeted"] if family in TRADEOFF_FAMILIES and suites and ev.tradeoff_grid else [],
+                add(family, cid, params, None, sections=naturals[:1], suite_list=["targeted"] if family in tradeoff and suites and ev.tradeoff_grid else [],
                     detail=False)
     for method in ("delta_single", "delta_wide", "bayes_known_smoothed"):
         add(method, method, None, None, sections=naturals, suite_list=suites)
@@ -745,7 +860,8 @@ def method_cost_profile(config: ExperimentConfig) -> dict[str, Any]:
     (main environment), from the model's own state accounting."""
     env = config.main_environment
     out: dict[str, Any] = {}
-    for method_id, spec in MODEL_ROSTER.items():
+    for method_id in roster_for(config).methods:
+        spec = MODEL_ROSTER[method_id]
         entry: dict[str, Any] = {"family": spec.family, "input_view": spec.input_view, "learned": spec.learned,
                                  "eval_only": spec.eval_only, "state_matched": spec.state_matched}
         if spec.input_view in ("neural", "wide", "symbolic"):
@@ -836,24 +952,97 @@ def research_md_sha256(repo_root: str | Path = REPO_ROOT) -> str:
 
 
 def method_roster(config: ExperimentConfig) -> dict[str, Any]:
+    roster = roster_for(config)
     return {
-        "learned": list(LEARNED_METHODS),
-        "interventions": list(EVAL_INTERVENTIONS),
-        "grids": {f: [make_config_id(f, p) for p in GRIDS[f]] for f in TUNED_FAMILIES},
+        "protocol_version": roster.version,
+        "learned": list(roster.learned),
+        "interventions": list(roster.eval_interventions),
+        "grids": {f: [make_config_id(f, p) for p in roster.grids[f]] for f in roster.tuned_families},
         "architectural": ["delta_single", "gated_delta_single", "delta_wide"],
-        "symbolic": ["table_threshold", "bayes_known_exact", "bayes_known_smoothed"],
+        "symbolic": [m for m in roster.methods if MODEL_ROSTER[m].family == "symbolic"],
         "references": ["oracle", "chance"],
-        "principal_families": list(PRINCIPAL_BASELINE_FAMILIES),
+        "principal_families": list(roster.principal_families),
+        "original_principal_families": list(ORIGINAL_PRINCIPAL_FAMILIES),
+        "original_grids": {f: [make_config_id(f, p) for p in ORIGINAL_GRIDS[f]] for f in ORIGINAL_GRIDS},
         "seeds": list(config.training.seeds),
     }
 
 
-def hypothesis_thresholds() -> dict[str, Any]:
+def amendment_sha256(config: ExperimentConfig, repo_root: str | Path = REPO_ROOT) -> str:
+    """SHA-256 of the registered amendment file (``config.amendment``, repository-relative)."""
+    if config.amendment is None:
+        raise ProtocolError(f"protocol {config.protocol_version} registers no amendment")
+    path = Path(repo_root) / config.amendment
+    if not path.is_file():
+        raise ProtocolError(f"amendment file {path} does not exist")
+    return sha256_file(path)
+
+
+def selection_rules() -> dict[str, Any]:
+    """The frozen selection rules of both selections (amendment 1.1.0, section 4)."""
     return {
-        "H1": {"min_difference_pp": H1_THRESHOLD_PP, "ci": "95% two-way paired bootstrap excludes 0", "endpoint": "final-quarter stable accuracy at the maximum horizon"},
-        "H2": {"temporary_retention_min_pp": H2_RETENTION_THRESHOLD_PP, "max_delay_increase_observations": H2_DELAY_MARGIN},
-        "H3": {"comparator": "dual_instant", "ci": "95% paired bootstrap lower bound > 0"},
-        "H4": {"rule": "positive CI at the maximum horizon and positive point difference in every later stream quarter"},
+        "rule": SELECTION_RULE,
+        "learned_candidate_score": "seed-averaged best.pt score over all confirmatory seeds, same split and window",
+        "reselection": "deterministic baselines are reselected on the confirm validation splits before any test access",
+        "table_rule": "maximum stable accuracy, then lexicographic config_id (table_threshold, table_refute)",
+        "selections": {
+            name: {
+                "split": spec["split"],
+                "window": spec["window"],
+                "candidates": list(spec["principal_families"]),
+                "grids": {f: [make_config_id(f, p) for p in spec["grids"][f]] for f in spec["grids"]},
+                "reported_families": list(spec["reported_families"]),
+            }
+            for name, spec in SELECTION_POOLS.items()
+        },
+    }
+
+
+def hypothesis_thresholds(version: str = PROTOCOL_VERSION) -> dict[str, Any]:
+    """The predeclared decision rules of one protocol version, frozen in ``protocol.json``.
+
+    Protocol 1.0.0: research.md 9. Protocol 1.1.0 (amendment section 5): the proposed
+    method is ``sediment_twopath`` against the ``long`` principal; secondary H1 rows
+    (a CI above 0 with a smaller estimate than the threshold is practically
+    inconclusive), descriptive H1-rule rows without a threshold, a minimum effect for
+    H3 and H3-mix, H4 conditional on H1, and an equivalence margin.
+    """
+    h1_endpoint = "final-quarter stable accuracy at the maximum horizon"
+    h1_ci = "95% two-way paired bootstrap excludes 0"
+    if version == ORIGINAL_PROTOCOL_VERSION:
+        return {
+            "H1": {"min_difference_pp": H1_THRESHOLD_PP, "ci": h1_ci, "endpoint": h1_endpoint},
+            "H2": {"temporary_retention_min_pp": H2_RETENTION_THRESHOLD_PP, "max_delay_increase_observations": H2_DELAY_MARGIN},
+            "H3": {"comparator": "dual_instant", "ci": "95% paired bootstrap lower bound > 0"},
+            "H4": {"rule": "positive CI at the maximum horizon and positive point difference in every later stream quarter"},
+            "n_boot": N_BOOT,
+        }
+    if version != PROTOCOL_VERSION:
+        raise ProtocolError(f"no decision rules for protocol {version!r}")
+    h3_ci = "95% paired bootstrap lower bound > 0; a smaller estimate than min_effect_pp is practically inconclusive"
+
+    def h1_row(proposed: str, comparator: str) -> dict[str, Any]:
+        return {"min_difference_pp": H1_THRESHOLD_PP, "ci": h1_ci, "endpoint": h1_endpoint, "proposed": proposed,
+                "comparator": comparator,
+                "practically_inconclusive": "95% CI above 0 and an estimate below min_difference_pp"}
+
+    return {
+        "H1": h1_row("sediment_twopath", "principal (long selection)"),
+        "H1-orig": h1_row("sediment", "principal (original selection)"),
+        "H1-sed-long": h1_row("sediment", "principal (long selection)"),
+        "H1-rule": {"endpoint": h1_endpoint, "proposed": "sediment_twopath",
+                    "comparator": "dual_twopath_rule and table_refute (long selection)",
+                    "decision": "descriptive: estimate and 95% two-way paired bootstrap CI, no decision threshold"},
+        "H2": {"temporary_retention_min_pp": H2_RETENTION_THRESHOLD_PP, "max_delay_increase_observations": H2_DELAY_MARGIN,
+               "proposed": "sediment_twopath", "comparator": "principal (long selection)"},
+        "H3": {"proposed": "sediment_twopath", "comparator": "sediment_twopath_noevid", "ci": h3_ci, "min_effect_pp": H3_MIN_EFFECT_PP},
+        "H3-mix": {"proposed": "sediment_twopath", "comparator": "sediment_twopath_nomix", "ci": h3_ci, "min_effect_pp": H3_MIN_EFFECT_PP},
+        "H3-orig": {"proposed": "sediment", "comparator": "dual_instant", "ci": h3_ci, "min_effect_pp": H3_MIN_EFFECT_PP},
+        "H4": {"rule": "positive CI in the final quarter at every listed horizon and positive point difference in every "
+                       "later stream quarter at the maximum horizon",
+               "final_quarter_ci_horizons": list(H4_FINAL_QUARTER_HORIZONS), "conditional_on": "H1"},
+        "equivalence": {"margin_pp": EQUIVALENCE_MARGIN_PP, "proposed": "sediment_twopath", "comparator": "principal (long selection)",
+                        "rule": "95% CI of the difference inside [-margin_pp, +margin_pp]"},
         "n_boot": N_BOOT,
     }
 
@@ -868,11 +1057,20 @@ def freeze_protocol(
 ) -> dict[str, Any]:
     """Write the sealed confirmatory ``protocol.json`` before any confirmatory test access.
 
-    Refuses a dirty git tree unless ``allow_dirty``. The confirm manifest (which only
-    hashes streams; no model sees them) is written beside the protocol and its hash is
-    frozen. Deterministic baselines are reselected on the confirm validation split by
-    the frozen rule, before test access.
+    Refuses a dirty git tree unless ``allow_dirty``, and a pilot directory without its
+    report (``<pilot>/report/summary.json``). The pilot must be a protocol 1.1.0 run on
+    an unprotected split whose report names the same run id, manifest and selection
+    hashes. The development gate of amendment 1.1.0, section 7, is recomputed from the
+    pilot's raw records (``sediment.report.development_gate``); its values and the
+    resulting ``designation`` are sealed in the protocol. Records the protocol version
+    and the amendment file with its SHA-256. The confirm manifest (which only hashes
+    streams; no model sees them) is written beside the protocol and its hash is frozen.
+    Deterministic baselines are reselected on the confirm validation splits by the
+    frozen rules, before test access.
     """
+    from sediment.report import ReportError, development_gate
+
+    require_current_protocol(config, "freeze")
     git = git_state(repo_root)
     if git["git_commit"] is None:
         raise ProtocolError(f"{repo_root} is not a git checkout; freeze needs a commit")
@@ -884,19 +1082,41 @@ def freeze_protocol(
     pilot_meta_path = pilot / METADATA_FILE
     if not pilot_meta_path.exists():
         raise ProtocolError(f"{pilot}: no pilot run (missing {METADATA_FILE})")
+    summary_path = pilot / "report" / "summary.json"
+    if not summary_path.exists():
+        raise ProtocolError(f"{pilot}: no pilot report (missing {summary_path.relative_to(pilot)}); run report before freeze")
     pilot_meta = read_json(pilot_meta_path)
+    pilot_config_path = pilot / CONFIG_RESOLVED_FILE
+    if not pilot_config_path.exists():
+        raise ProtocolError(f"{pilot}: no pilot run (missing {CONFIG_RESOLVED_FILE})")
+    pilot_config = load_resolved_config(pilot_config_path)
+    versions = {"metadata.json": pilot_meta.get("protocol_version"), CONFIG_RESOLVED_FILE: pilot_config.protocol_version}
+    if set(versions.values()) != {PROTOCOL_VERSION}:
+        raise ProtocolError(f"{pilot}: the development gate needs a protocol {PROTOCOL_VERSION} pilot, got {versions}")
+    if is_protected_split(pilot_config.evaluation.split):
+        raise ProtocolError(f"{pilot}: a pilot evaluates an unprotected split, not {pilot_config.evaluation.split!r}")
+    try:
+        gate = development_gate(pilot)
+    except ReportError as exc:
+        raise ProtocolError(f"{pilot}: the development gate cannot be computed: {exc}") from exc
+    pilot_report = read_json(summary_path)
+    expected = {"run_id": gate["pilot_run_id"], "protocol_version": PROTOCOL_VERSION,
+                "manifest_sha256": gate["pilot_manifest_sha256"], "selection_sha256": gate["pilot_selection_sha256"]}
+    stale = sorted(k for k, v in expected.items() if pilot_report.get(k) != v)
+    if stale:
+        raise ProtocolError(f"{summary_path}: {stale} do not match the pilot run; rerun report before freeze")
     pilot_summary: dict[str, Any] = {
         "run_dir": str(pilot),
         "run_id": pilot_meta.get("run_id"),
         "config_name": pilot_meta.get("config_name"),
         "config_hash": pilot_meta.get("config_hash"),
+        "protocol_version": PROTOCOL_VERSION,
     }
     for name in (SELECTION_FILE, MANIFEST_FILE, "report/summary.json"):
         p = pilot / name
         pilot_summary[f"{name}_sha256"] = sha256_file(p) if p.exists() else None
-    summary_path = pilot / "report" / "summary.json"
-    if summary_path.exists():
-        pilot_summary["hypotheses"] = {k: v.get("status") for k, v in read_json(summary_path).get("hypotheses", {}).items()}
+    pilot_summary["hypotheses"] = {k: v.get("status") for k, v in read_json(summary_path).get("hypotheses", {}).items()}
+    amendment = {"path": config.amendment, "sha256": amendment_sha256(config, repo_root)}
 
     out_path = Path(out_path)
     manifest = build_manifest(config)
@@ -905,34 +1125,31 @@ def freeze_protocol(
     protocol = seal(
         {
             "schema_version": SCHEMA_VERSION,
-            "protocol_version": PROTOCOL_VERSION,
+            "protocol_version": config.protocol_version,
             "created_utc": utc_now(),
             "git_commit": git["git_commit"],
             "git_dirty": git["git_dirty"],
             "allow_dirty": bool(allow_dirty),
             "research_md_sha256": research_md_sha256(repo_root),
+            "amendment": amendment,
             "config_name": config.name,
             "config_sha256": config.config_hash(),
             "confirm_manifest_sha256": manifest["manifest_sha256"],
             "platform_fingerprint": platform_fingerprint(),
             "statistics_seed": STATISTICS_SEED,
-            "thresholds": hypothesis_thresholds(),
-            "selection_rule": {
-                "rule": SELECTION_RULE,
-                "candidates": list(PRINCIPAL_BASELINE_FAMILIES),
-                "learned_candidate_score": "seed-averaged best.pt validation score over all confirmatory seeds",
-                "reselection": "deterministic baselines are reselected on the confirm validation split before any test access",
-                "table_threshold": "maximum validation stable accuracy, then lexicographic config_id",
-            },
+            "thresholds": hypothesis_thresholds(config.protocol_version),
+            "selection_rule": selection_rules(),
             "split_namespaces": {
                 "train": [f"train_seed_{s}" for s in config.training.seeds],
-                "validation": "validation",
+                "validation": VALIDATION_SPLIT,
+                "validation_long": VALIDATION_LONG_SPLIT,
                 "test": ev.split,
                 "ood": [f"{ev.ood_split_prefix}_{e}" for e in ev.ood_environments],
                 "diagnostic": ev.diagnostic_split,
             },
             "method_roster": method_roster(config),
             "pilot_summary": pilot_summary,
+            "development_gate": gate,
         },
         "protocol_sha256",
     )
@@ -942,12 +1159,22 @@ def freeze_protocol(
 
 def protocol_problems(protocol: Mapping[str, Any], config: ExperimentConfig, *, repo_root: str | Path = REPO_ROOT) -> list[str]:
     """Fields of a sealed protocol that do not match the current code commit, tree state,
-    research.md, config, platform, decision rules, or statistics seed (empty if none)."""
+    research.md, amendment, config, platform, decision rules, or statistics seed (empty
+    if none)."""
     problems = []
     if protocol["config_sha256"] != config.config_hash():
         problems.append("config_sha256")
     if protocol["research_md_sha256"] != research_md_sha256(repo_root):
         problems.append("research_md_sha256")
+    if protocol.get("protocol_version") != config.protocol_version:
+        problems.append("protocol_version")
+    recorded = protocol.get("amendment")
+    if recorded is None or recorded.get("path") != config.amendment:
+        problems.append("amendment_path")
+    else:
+        path = Path(repo_root) / recorded["path"]
+        if not path.is_file() or sha256_file(path) != recorded.get("sha256"):
+            problems.append("amendment_sha256")
     git = git_state(repo_root)
     if protocol["git_commit"] != git["git_commit"]:
         problems.append("git_commit")
@@ -955,9 +1182,9 @@ def protocol_problems(protocol: Mapping[str, Any], config: ExperimentConfig, *, 
         problems.append("git working tree is dirty")
     if protocol["platform_fingerprint"] != platform_fingerprint():
         problems.append("platform_fingerprint")
-    if protocol["method_roster"] != method_roster(config) or protocol["selection_rule"]["rule"] != SELECTION_RULE:
+    if protocol["method_roster"] != method_roster(config) or protocol["selection_rule"] != selection_rules():
         problems.append("method_roster/selection_rule")
-    if protocol["thresholds"] != hypothesis_thresholds():
+    if protocol["thresholds"] != hypothesis_thresholds(config.protocol_version):
         problems.append("thresholds")
     if protocol["statistics_seed"] != STATISTICS_SEED:
         problems.append("statistics_seed")
@@ -995,6 +1222,14 @@ class RunSummary:
     units_completed: int
     units_skipped: list[str]
     budget: dict[str, Any]
+    # Completion against the full registered plan (every OOD and diagnostic condition).
+    units_registered: int
+    units_registered_completed: int
+    measured_cost: dict[str, Any]
+
+    @property
+    def complete(self) -> bool:
+        return self.failures == 0 and not self.units_skipped and self.units_registered_completed == self.units_registered
 
 
 def check_budget(config: ExperimentConfig, run_dir: Path, device: torch.device, *, override_cap: bool) -> dict[str, Any]:
@@ -1031,11 +1266,17 @@ def run_experiment(config: ExperimentConfig, out_dir: str | Path, options: RunOp
     """The orchestrated run (research.md 11): budget check, manifest, training, tuning,
     validation selection (sealed before any test access), then every evaluation unit."""
     opts = options or RunOptions()
+    require_current_protocol(config, "run")
+    roster = roster_for(config)
     run_dir = Path(out_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     device = resolve_device(opts.device)
-    if config.evaluation.split == "confirm_test" and opts.protocol is None and not (run_dir / PROTOCOL_FILE).exists():
+    confirmatory = is_protected_split(config.evaluation.split)
+    if confirmatory and opts.protocol is None and not (run_dir / PROTOCOL_FILE).exists():
         raise ProtocolError("a confirmatory run needs --protocol (written by freeze)")
+    if confirmatory and (opts.skip_ood or opts.skip_diagnostics):
+        raise ProtocolError("a confirmatory run executes every registered condition; --skip-ood and --skip-diagnostics "
+                            "are refused")
     t_start = time.perf_counter()
     write_resolved_config(run_dir, config)
     meta = begin_metadata(run_dir, config, command="run", device=device, options={
@@ -1076,12 +1317,17 @@ def run_experiment(config: ExperimentConfig, out_dir: str | Path, options: RunOp
     _verify_episodes(val_eps, section(manifest, "validation"))
     trained: dict[tuple[str, int], bool] = {}
     det_events: list[Any] = []
-    for method in LEARNED_METHODS:
+    git = git_state()
+    recorded_training = set(read_json(run_dir / RESOURCES_FILE).get("training", {}))
+    for method in roster.learned:
         cid = learned_config_id(method, config.training)
         for seed in config.training.seeds:
             unit_dir = model_dir(run_dir, method, cid, seed)
             was_done = (unit_dir / DONE_SENTINEL).exists()
+            if was_done and confirmatory:
+                check_reusable_training(unit_dir, git)
             t0 = time.perf_counter()
+            key = f"{method}|{seed}"
             try:
                 if device.type == "cuda":
                     torch.cuda.reset_peak_memory_stats(device)
@@ -1090,29 +1336,45 @@ def run_experiment(config: ExperimentConfig, out_dir: str | Path, options: RunOp
                 det_events += [f"{method}/{seed}: {w}" for w in res.determinism.get("warnings", []) + res.determinism.get("exceptions", [])]
                 if not was_done:  # keep the timing of the invocation that did the work
                     rec = {**_train_result_record(res, time.perf_counter() - t0, device), **peak_memory(device)}
-                    _update_resources(run_dir, lambda d, k=f"{method}|{seed}", r=rec: d.setdefault("training", {}).__setitem__(k, r))
+                    _update_resources(run_dir, lambda d, k=key, r=rec: d.setdefault("training", {}).__setitem__(k, r))
+                elif key not in recorded_training:  # trained outside this run directory's invocations
+                    rec = _reused_training_record(res)
+                    _update_resources(run_dir, lambda d, k=key, r=rec: d.setdefault("training", {}).__setitem__(k, r))
             except _FATAL:
                 raise
             except Exception as exc:  # recorded; dependent evaluation units are skipped
                 trained[(method, seed)] = False
                 fail(exc, method_id=method, config_id=cid, seed=seed, stage="train")
     update_invocation(run_dir, deterministic_algorithms={"requested": True, "warn_only": True, "events": det_events})
+    tuned_before = (run_dir / TUNING_DIR / TUNING_FILE).exists()
+    t0 = time.perf_counter()
     tuning = tune_baselines(config, run_dir / TUNING_DIR, device=device, manifest=manifest)
+    if not tuned_before:
+        rec = {"wall_s": time.perf_counter() - t0, "device": str(device), "torch_threads": torch.get_num_threads()}
+        _update_resources(run_dir, lambda d: d.__setitem__("tuning", rec))
+
+    def finish(**fields: Any) -> dict[str, Any]:
+        cost = measured_cost(config, read_json(run_dir / RESOURCES_FILE), device)
+        _update_resources(run_dir, lambda d: d.__setitem__("measured_cost", cost))
+        update_invocation(run_dir, finished_utc=utc_now(), failures=failures, measured_cost=cost, **fields)
+        return cost
 
     # Stage 2: frozen validation selection, sealed before any test access.
     selection_path = run_dir / SELECTION_FILE
     try:
-        cands = [c for c in tuning["candidates"]] + learned_candidates(run_dir, config, val_eps, device)
+        cands = [c for c in tuning["candidates"]] + learned_candidates(run_dir, config, device, manifest=manifest)
         selection = select_baselines_from_validation(cands, out_path=selection_path, expected_seeds=config.training.seeds, protocol=protocol)
     except _FATAL:
         raise
     except Exception as exc:
         fail(exc, method_id=None, config_id=None, seed=None, stage="selection")
-        update_invocation(run_dir, finished_utc=utc_now(), failures=failures, aborted="selection")
-        return RunSummary(run_dir, run_id, failures, 0, 0, [], budget)
-    selected = [selection["principal"]["config_id"]] + ([selection["table_threshold"]["config_id"]] if selection["table_threshold"] else [])
+        cost = finish(aborted="selection", complete=False)
+        return RunSummary(run_dir, run_id, failures, 0, 0, [], budget, 0, 0, cost)
+    selected = selected_config_ids(selection)
 
-    # Stages 3-4: evaluation units, grouped by section.
+    # Stages 3-4: evaluation units, grouped by section. Completion is judged against
+    # the full registered plan, also when OOD or diagnostic conditions are skipped.
+    registered = build_eval_plan(config, selected)
     plan = build_eval_plan(config, selected, include_ood=not opts.skip_ood, include_diagnostics=not opts.skip_diagnostics)
     done = reconcile_eval_outputs(run_dir)
     cache = _ModelCache(run_dir, config, device)
@@ -1148,9 +1410,10 @@ def run_experiment(config: ExperimentConfig, out_dir: str | Path, options: RunOp
                 continue
             wall = time.perf_counter() - t0
             completed += 1
+            done.add(unit.key)
             timing = {"suite": unit.suite, "section": name, "method_id": unit.method_id, "config_id": unit.config_id,
                       "seed": unit.seed, "wall_s": wall, "device": str(run_device_for(unit.method_id, device)),
-                      "batch_episodes": len(episodes), **counts, **peak_memory(device)}
+                      "torch_threads": torch.get_num_threads(), "batch_episodes": len(episodes), **counts, **peak_memory(device)}
             _update_resources(run_dir, lambda d, k=unit.key, t=timing: d.setdefault("eval_units", {}).__setitem__(k, t))
             logger.info("evaluated %s in %.2fs", unit.key, wall)
         del data, episodes
@@ -1160,9 +1423,13 @@ def run_experiment(config: ExperimentConfig, out_dir: str | Path, options: RunOp
     _update_resources(run_dir, lambda d: d.setdefault("invocations", []).append(
         {"command": "run", "finished_utc": utc_now(), "wall_s": wall, "device": str(device),
          "device_time_s": wall if device.type == "cuda" else None, **mem}))
-    update_invocation(run_dir, finished_utc=utc_now(), failures=failures, wall_s=wall, units_total=len(plan),
-                      units_completed=completed, units_skipped=skipped)
-    return RunSummary(run_dir, run_id, failures, len(plan), completed, skipped, budget)
+    registered_completed = sum(u.key in done for u in registered)
+    summary = RunSummary(run_dir, run_id, failures, len(plan), completed, skipped, budget, len(registered),
+                         registered_completed, {})
+    summary.measured_cost = finish(wall_s=wall, units_total=len(plan), units_completed=completed, units_skipped=skipped,
+                                   units_registered=len(registered), units_registered_completed=registered_completed,
+                                   complete=summary.complete)
+    return summary
 
 
 __all__ = [
@@ -1174,10 +1441,13 @@ __all__ = [
     "build_eval_plan",
     "check_budget",
     "freeze_protocol",
+    "learned_candidates",
+    "roster_for",
     "git_state",
     "protocol_problems",
     "run_experiment",
     "train_unit",
     "tune_baselines",
+    "validation_sets",
     "verify_protocol",
 ]

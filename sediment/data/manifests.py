@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 
-from sediment import PROTOCOL_VERSION, SCHEMA_VERSION
+from sediment import SCHEMA_VERSION
 from sediment.config import ExperimentConfig, canonical_json, sha256_hex
 from sediment.data.events import EpisodeData, EventKind
 from sediment.data.generator import (
@@ -38,7 +38,7 @@ from sediment.data.schedules import (
 from sediment.rng import EpisodeStreams, train_split_name
 
 FIXED_SPLITS = frozenset(
-    {"validation", "pilot_eval", "diagnostic_dev", "diagnostic_pilot", "confirm_test", "diagnostic_confirm"}
+    {"validation", "validation_long", "pilot_eval", "diagnostic_dev", "diagnostic_pilot", "confirm_test", "diagnostic_confirm"}
 )
 _SPLIT_PATTERNS = (
     re.compile(r"^train_seed_\d+$"),
@@ -81,8 +81,10 @@ def cpu_model() -> str:
     return platform.processor() or platform.machine()
 
 
-def platform_fingerprint() -> dict[str, str]:
-    """Interpreter, OS/architecture, CPU model, package versions, and NumPy BLAS/LAPACK build."""
+def platform_fingerprint() -> dict[str, Any]:
+    """Interpreter, OS/architecture, CPU model, package versions, NumPy BLAS/LAPACK build,
+    and the torch CPU thread count (CPU float results and CPU-core-hour accounting depend
+    on it, so the manifest, freeze, confirmatory run and report use one thread count)."""
     import torch
     import yaml
 
@@ -98,6 +100,7 @@ def platform_fingerprint() -> dict[str, str]:
         "numpy_blas": _linalg_library(deps, "blas"),
         "numpy_lapack": _linalg_library(deps, "lapack"),
         "torch": torch.__version__,
+        "torch_threads": torch.get_num_threads(),
         "pyyaml": yaml.__version__,
     }
 
@@ -186,6 +189,8 @@ def _section_specs(config: ExperimentConfig) -> Iterator[tuple[str, str]]:
     """(section name, split) for every fixed-episode section of the configuration."""
     ev = config.evaluation
     yield "validation", "validation"
+    if ev.has_validation_long:
+        yield "validation_long", "validation_long"
     yield "test", ev.split
     for env_name in ev.ood_environments:
         yield f"ood/{env_name}", f"{ev.ood_split_prefix}_{env_name}"
@@ -207,6 +212,9 @@ def _build_section(config: ExperimentConfig, name: str, split: str) -> dict[str,
     validate_split_name(split)
     if name == "validation":
         return _natural_section(config, name, split, config.environment, range(ev.validation_episodes), (ev.validation_length,))
+    if name == "validation_long":
+        assert ev.validation_long_length is not None
+        return _natural_section(config, name, split, config.environment, range(ev.validation_long_episodes), (ev.validation_long_length,))
     if name == "test":
         return _natural_section(config, name, split, config.environment, range(ev.episodes), ev.horizons)
     if name.startswith("ood/"):
@@ -321,7 +329,7 @@ def build_manifest(config: ExperimentConfig, *, sections: Iterable[str] | None =
         specs = [(name, split) for name, split in specs if name in wanted]
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "protocol_version": PROTOCOL_VERSION,
+        "protocol_version": config.protocol_version,
         "config_name": config.name,
         "config_hash": config.config_hash(),
         "master_seed": config.master_seed,

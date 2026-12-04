@@ -64,6 +64,8 @@ from sediment.rng import (
     train_split_name,
 )
 
+from conftest import FIXTURE_MASTER_SEED, REAL_MASTER_SEEDS, ConfirmatoryStreamAccess
+
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
 
 OBS = int(EventKind.OBSERVE)
@@ -118,19 +120,26 @@ def test_environment_table_matches_plan(environments):
     assert environments["id"].zipf_exponent is None
 
 
+AMENDED_VAL_STEPS = tuple(range(256, 4097, 256))  # amendment 1.1.0, section 3
+
+
 @pytest.mark.parametrize(
-    "name, K, V, d_k, batch, lengths, steps, seg, seeds, val, evals, val_steps, caps",
+    "name, K, V, d_k, batch, lengths, steps, seg, seeds, val, val_long, evals, val_steps, caps",
     [
-        ("smoke", 8, 8, 16, 4, (64,), 4, 64, (11,), (4, 64), (4, (64, 128)), (4,), (0.25, 0.5)),
-        ("pilot", 32, 16, 64, 16, (256, 512), 128, 128, (11, 23), (32, 512), (24, (512, 4096, 16384)), (32, 64, 96, 128), (3.0, 6.0)),
+        ("smoke", 8, 8, 16, 4, (64,), 4, 64, (11,), (4, 64), (2, 256), (4, (64, 128)), (4,), (0.25, 0.5)),
         (
-            "confirm", 32, 16, 64, 16, (256, 512), 384, 128, (11, 23, 37, 41, 53), (64, 512),
-            (64, (512, 1024, 4096, 16384)), (64, 128, 192, 256, 320, 384), (12.0, 48.0),
+            "pilot", 32, 16, 64, 16, (256, 512), 4096, 128, (11, 23), (32, 512), (8, 16384),
+            (24, (512, 4096, 16384)), AMENDED_VAL_STEPS, (3.0, 12.0),
+        ),
+        (
+            "confirm", 32, 16, 64, 16, (256, 512), 4096, 128, (11, 23, 37, 41, 53), (64, 512), (16, 16384),
+            (64, (512, 1024, 4096, 16384)), AMENDED_VAL_STEPS, (12.0, 48.0),
         ),
     ],
 )
-def test_experiment_configs_match_plan(name, K, V, d_k, batch, lengths, steps, seg, seeds, val, evals, val_steps, caps):
+def test_experiment_configs_match_plan(name, K, V, d_k, batch, lengths, steps, seg, seeds, val, val_long, evals, val_steps, caps):
     c = load_experiment_config(CONFIG_DIR / f"{name}.yaml")
+    assert (c.protocol_version, c.amendment) == ("1.1.0", "amendments/1.1.0.md")
     env = c.main_environment
     assert (env.K, env.V, env.d_k) == (K, V, d_k)
     tr = c.training
@@ -139,6 +148,7 @@ def test_experiment_configs_match_plan(name, K, V, d_k, batch, lengths, steps, s
     assert (tr.lr, tr.betas, tr.eps, tr.weight_decay, tr.grad_clip) == (3e-3, (0.9, 0.999), 1e-8, 1e-4, 1.0)
     ev = c.evaluation
     assert (ev.validation_episodes, ev.validation_length) == val
+    assert (ev.validation_long_episodes, ev.validation_long_length) == val_long
     assert (ev.episodes, ev.horizons) == evals
     assert (c.budget.gpu_hours_cap, c.budget.cpu_core_hours_cap) == caps
     if name != "smoke":
@@ -827,8 +837,10 @@ def test_split_names():
 def test_smoke_manifest_build_verify_and_immutability(smoke_config, tmp_path):
     manifest = build_manifest(smoke_config)
     names = [s["name"] for s in manifest["sections"]]
-    assert names == ["validation", "test", "diagnostic/paired_prefix", "diagnostic/targeted", "diagnostic/idle_gap"]
-    test_section = manifest["sections"][1]
+    assert names == ["validation", "validation_long", "test", "diagnostic/paired_prefix", "diagnostic/targeted", "diagnostic/idle_gap"]
+    long_section = manifest["sections"][1]
+    assert (long_section["split"], long_section["horizon"], len(long_section["episodes"])) == ("validation_long", 256, 2)
+    test_section = manifest["sections"][2]
     assert test_section["horizon"] == 128 and set(test_section["episodes"][0]["prefixes"]) == {"64"}
     assert all("public_stream_hash" in r and "target_stream_hash" in r for r in test_section["episodes"])
     path = tmp_path / "manifest.json"
@@ -883,6 +895,22 @@ def test_pilot_namespaces_disjoint_from_confirm():
     assert pilot.evaluation.split != confirm.evaluation.split
     assert pilot.evaluation.diagnostic_split != confirm.evaluation.diagnostic_split
     assert pilot.evaluation.ood_split_prefix != confirm.evaluation.ood_split_prefix
-    p = {derive_seed(pilot.master_seed, pilot.evaluation.split, "id", i, "codebook") for i in range(64)}
-    c = {derive_seed(confirm.master_seed, confirm.evaluation.split, "id", i, "codebook") for i in range(64)}
+    # Seeds of the fixture master seed: no test derives a confirmatory seed from the
+    # registered master seed (conftest guard).
+    p = {derive_seed(FIXTURE_MASTER_SEED, pilot.evaluation.split, "id", i, "codebook") for i in range(64)}
+    c = {derive_seed(FIXTURE_MASTER_SEED, confirm.evaluation.split, "id", i, "codebook") for i in range(64)}
     assert not p & c
+
+
+def test_tests_never_derive_confirmatory_seeds_from_the_registered_master_seed(environments, smoke_config):
+    env = environments["id"]
+    assert REAL_MASTER_SEEDS == {load_experiment_config(CONFIG_DIR / f"{n}.yaml").master_seed for n in ("smoke", "pilot", "confirm")}
+    for split in ("confirm_test", "confirm_ood_long_bursts", "diagnostic_confirm"):
+        with pytest.raises(ConfirmatoryStreamAccess):
+            generate_episode(env, 128, master_seed=next(iter(REAL_MASTER_SEEDS)), split=split, episode_index=0)
+        assert generate_episode(env, 128, master_seed=FIXTURE_MASTER_SEED, split=split, episode_index=0).length == 128
+    with pytest.raises(ConfirmatoryStreamAccess):  # manifests and diagnostic suites derive seeds the same way
+        build_manifest(load_experiment_config(CONFIG_DIR / "confirm.yaml"), sections=["test"])
+    with pytest.raises(ConfirmatoryStreamAccess):
+        generate_paired_prefix_suite(env, master_seed=next(iter(REAL_MASTER_SEEDS)), split="diagnostic_confirm", num_cases=1)
+    assert generate_episode(env, 128, master_seed=smoke_config.master_seed, split="pilot_eval", episode_index=0).length == 128

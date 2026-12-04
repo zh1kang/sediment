@@ -345,6 +345,14 @@ class IdleGapCase:
     episodes: dict[int, EpisodeData]  # standalone episode per gap length G
 
 
+def idle_gap_episode_id(split: str, env_name: str, episode_index: str, probe_gaps: Sequence[int]) -> str:
+    """Episode id of an idle-gap stream: ``#multi`` for one stream probed at several
+    gaps (the evaluated form), ``#G<gap>`` for a standalone single-gap stream."""
+    gaps = list(probe_gaps)
+    gap_tag = "multi" if len(gaps) > 1 else f"G{gaps[0]}"
+    return f"{episode_id_for(split, env_name, episode_index)}#{gap_tag}"
+
+
 def idle_gap_episode(
     env: EnvironmentConfig,
     spec: IdleGapSpec,
@@ -409,9 +417,8 @@ def idle_gap_episode(
         "probe_gaps": gaps,
         "probe_event_indices": tuple(probes),
     }
-    gap_tag = "multi" if len(gaps) > 1 else f"G{gaps[0]}"
     return sim.build(
-        episode_id=f"{episode_id_for(split, env.name, spec.episode_index)}#{gap_tag}",
+        episode_id=idle_gap_episode_id(split, env.name, spec.episode_index, gaps),
         streams=streams,
         codebook=codebook,
         codebook_wide=codebook_wide,

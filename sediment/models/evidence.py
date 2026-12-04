@@ -18,6 +18,14 @@ Feature layout (all bounded in ``[0, 1]``)::
 
 Norms use the exact ``torch.linalg.vector_norm`` (no epsilon); its subgradient at
 ``v == s`` is a finite zero.
+
+The two-path memory (amendment 1.1.0, section 2.1) appends one feature::
+
+    z[:, 7] = clip(<f, s>, 0, 1)
+
+where ``f`` is the fast read before the write (no autograd) and ``s`` the
+differentiable slow read: it is high when the previous fast winner equals the slow
+winner.
 """
 
 from __future__ import annotations
@@ -36,6 +44,8 @@ SLOW_FEATURE_INDICES: tuple[int, ...] = (1, 3, 6)
 FAST_FEATURE_INDICES: tuple[int, ...] = (0, 2, 4, 5)
 EVIDENCE_FEATURE_INDEX = 4
 FEATURE_NAMES: tuple[str, ...] = ("m_f", "m_s", "res_f", "res_s", "r_new_over_R", "max_f", "max_s")
+NUM_TWO_PATH_FEATURES = 8
+FAST_SLOW_AGREEMENT_INDEX = 7
 
 _SQRT2 = math.sqrt(2.0)
 
@@ -90,6 +100,11 @@ def assemble_features(fast_z: Tensor, slow_z: Tensor) -> Tensor:
     return torch.stack(
         [fast_z[:, 0], slow_z[:, 0], fast_z[:, 1], slow_z[:, 1], fast_z[:, 2], fast_z[:, 3], slow_z[:, 2]], dim=-1
     )
+
+
+def two_path_features(ev: "Evidence") -> Tensor:
+    """``[B, 8]``: the 7 registered features and ``clip(<f, s>, 0, 1)``."""
+    return torch.cat([ev.z, agreement_feature(ev.f, ev.s)], dim=-1)
 
 
 def compute_evidence(

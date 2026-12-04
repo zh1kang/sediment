@@ -19,9 +19,12 @@ from sediment.evaluate import (
     record_failure,
     seal,
     select_baselines_from_validation,
+    selected_config_ids,
+    selection_pool,
 )
 from sediment.io import read_json, read_jsonl, write_json_atomic
-from sediment.models import select_view
+from sediment.models import GRIDS, MODEL_ROSTER, ORIGINAL_PRINCIPAL_FAMILIES, select_view
+from sediment.models import config_id as make_config_id
 from sediment.train import (
     CheckpointError,
     deterministic_algorithms,
@@ -33,8 +36,10 @@ from sediment.train import (
     parameter_checksum,
     query_loss,
     resolve_device,
+    final_quarter_window,
     train_model,
     validation_episodes,
+    validation_long_episodes,
 )
 
 OBS, QC, QS = int(EventKind.OBSERVE), int(EventKind.QUERY_CURRENT), int(EventKind.QUERY_STABLE)
@@ -182,6 +187,8 @@ def test_training_run_artifacts_and_weights_only_checkpoints(smoke4, tmp_path):
         load_checkpoint(out / "checkpoints/best.pt", method_id="sediment", config_id="sediment__lr=0.01")
     done = read_json(out / ".done")
     assert done["config_hash"] == smoke4.config_hash() and done["schema_version"] == "1.0.0"
+    assert done["provenance"] == res.provenance
+    assert {"git_commit", "git_dirty", "torch_threads", "device", "wall_s", "finished_utc"} <= set(done["provenance"])
     val = read_jsonl(out / "validation_metrics.jsonl")
     assert [r["step"] for r in val] == [2, 4]
     best = min(val, key=lambda r: (r["stable_nll_macro"], r["step"]))
@@ -247,6 +254,31 @@ def test_validation_is_frozen_and_from_zero_state(smoke_config, model_factory):
     assert table["stable_nll_macro"] is None and table["stable_accuracy_macro"] is not None
 
 
+def test_validation_long_final_quarter_window(smoke_config, model_factory):
+    env = smoke_config.main_environment
+    eps = validation_long_episodes(smoke_config)
+    assert len(eps) == 2 and all(ep.split == "validation_long" and ep.length == 256 for ep in eps)
+    assert {ep.episode_id for ep in eps}.isdisjoint({ep.episode_id for ep in validation_episodes(smoke_config)})
+    assert final_quarter_window(256) == (192, 256)
+    col = collate_episodes(eps)
+    model = model_factory("dual_fixed", env)
+    window = evaluate_validation(model, col, window=(192, 256))
+    whole = evaluate_validation(model, col)
+    assert window["window"] == [192, 256] and whole["window"] == [0, 256]
+    with torch.no_grad():
+        logits, _, _ = model(col.public_neural)
+    accs = []
+    for b in range(2):
+        rows = torch.nonzero(col.kind[b, 192:] == QS).flatten() + 192
+        accs.append(float((logits[b, rows].argmax(-1) == col.private.target[b, rows]).double().mean()))
+    assert window["stable_accuracy_macro"] == pytest.approx(sum(accs) / 2, rel=1e-12)
+    assert window["stable_queries"] < whole["stable_queries"]
+    with pytest.raises(ValueError):
+        evaluate_validation(model, col, window=(192, 300))
+    with pytest.raises(ValueError):
+        final_quarter_window(250)
+
+
 def test_validation_mean_gate_and_interventions(smoke_config, model_factory):
     env = smoke_config.main_environment
     eps = validation_episodes(smoke_config)
@@ -266,29 +298,122 @@ def test_validation_mean_gate_and_interventions(smoke_config, model_factory):
         compute_validation_mean_gate(model_factory("dual_instant", env), eps)
 
 
+def _cand(method_id, config_id, acc, nll, *, seed=None, split="validation"):
+    return {"method_id": method_id, "config_id": config_id, "seed": seed, "split": split,
+            "stable_accuracy_macro": acc, "stable_nll_macro": nll}
+
+
+def _full_candidates(overrides=(), *, seeds=(11, 23), acc=0.1, nll=5.0):
+    """Every registered validation candidate on both splits with a low filler score,
+    then ``overrides`` (same split, config id and seed replace a filler row)."""
+    rows = {}
+    for split in ("validation", "validation_long"):
+        for family, grid in GRIDS.items():
+            for params in grid:
+                cid = make_config_id(family, params)
+                rows[(split, cid, None)] = _cand(family, cid, acc, nll if MODEL_ROSTER[family].probabilistic else None, split=split)
+        for seed in seeds:
+            rows[(split, "dual_trainable_constant", seed)] = _cand("dual_trainable_constant", "dual_trainable_constant", acc, nll,
+                                                                   seed=seed, split=split)
+    for c in overrides:
+        rows[(c["split"], c["config_id"], c["seed"])] = c
+    return list(rows.values())
+
+
 def test_selection_rule_and_immutability(tmp_path):
-    cands = [
-        {"method_id": "dual_fixed", "config_id": "dual_fixed__c=0.5", "seed": None, "stable_accuracy_macro": 0.8, "stable_nll_macro": 0.6},
-        {"method_id": "dual_fixed", "config_id": "dual_fixed__c=0.25", "seed": None, "stable_accuracy_macro": 0.8, "stable_nll_macro": 0.6},
-        {"method_id": "dual_threshold", "config_id": "dual_threshold__h=2", "seed": None, "stable_accuracy_macro": 0.8, "stable_nll_macro": 0.7},
-        {"method_id": "dual_surprise", "config_id": "dual_surprise__b=2__c0=0.25", "seed": None, "stable_accuracy_macro": 0.7, "stable_nll_macro": 0.1},
-        {"method_id": "dual_trainable_constant", "config_id": "dual_trainable_constant", "seed": 11, "stable_accuracy_macro": 0.9, "stable_nll_macro": 0.5},
-        {"method_id": "dual_trainable_constant", "config_id": "dual_trainable_constant", "seed": 23, "stable_accuracy_macro": 0.6, "stable_nll_macro": 0.5},
-        {"method_id": "table_threshold", "config_id": "table_threshold__h=3", "seed": None, "stable_accuracy_macro": 0.85, "stable_nll_macro": None},
-        {"method_id": "table_threshold", "config_id": "table_threshold__h=2", "seed": None, "stable_accuracy_macro": 0.85, "stable_nll_macro": None},
-        {"method_id": "sediment", "config_id": "sediment", "seed": 11, "stable_accuracy_macro": 0.99, "stable_nll_macro": 0.01},
+    original = [
+        _cand("dual_fixed", "dual_fixed__c=0.5", 0.8, 0.6),
+        _cand("dual_fixed", "dual_fixed__c=0.25", 0.8, 0.6),
+        _cand("dual_threshold", "dual_threshold__h=2", 0.8, 0.7),
+        _cand("dual_surprise", "dual_surprise__b=2__c0=0.25", 0.7, 0.1),
+        _cand("dual_trainable_constant", "dual_trainable_constant", 0.9, 0.5, seed=11),
+        _cand("dual_trainable_constant", "dual_trainable_constant", 0.6, 0.5, seed=23),
+        _cand("table_threshold", "table_threshold__h=3", 0.85, None),
+        _cand("table_threshold", "table_threshold__h=2", 0.85, None),
+        _cand("sediment", "sediment", 0.99, 0.01, seed=11),
+        # Registered by amendment 1.1.0 only: never in the original pool.
+        _cand("dual_novelty", "dual_novelty__g_hi=0.5__g_lo=0.08", 0.99, 0.01),
+        _cand("dual_fixed", "dual_fixed__c=0.05", 0.95, 0.1),
+        _cand("dual_fixed", "dual_fixed__c=0.07", 0.95, 0.1),
+        _cand("table_refute", "table_refute__h=9", 0.99, None),
+        _cand("dual_twopath_rule", "dual_twopath_rule__h=9", 0.99, 0.01),
     ]
+    long = [
+        _cand("dual_fixed", "dual_fixed__c=0.1", 0.7, 0.9, split="validation_long"),
+        _cand("dual_fixed", "dual_fixed__c=0.07", 0.72, 0.8, split="validation_long"),
+        _cand("dual_novelty", "dual_novelty__g_hi=0.35__g_lo=0.03", 0.72, 0.7, split="validation_long"),
+        _cand("dual_trainable_constant", "dual_trainable_constant", 0.6, 0.5, seed=11, split="validation_long"),
+        _cand("dual_trainable_constant", "dual_trainable_constant", 0.6, 0.5, seed=23, split="validation_long"),
+        _cand("table_threshold", "table_threshold__h=12", 0.5, None, split="validation_long"),
+        _cand("table_threshold", "table_threshold__h=1", 0.6, None, split="validation_long"),
+        _cand("table_refute", "table_refute__h=9", 0.8, None, split="validation_long"),
+        _cand("table_refute", "table_refute__h=8", 0.8, None, split="validation_long"),
+        _cand("dual_twopath_rule", "dual_twopath_rule__h=9", 0.75, 0.6, split="validation_long"),
+        _cand("dual_twopath_rule", "dual_twopath_rule__h=8", 0.75, 0.5, split="validation_long"),
+        _cand("sediment_twopath", "sediment_twopath", 0.99, 0.01, seed=11, split="validation_long"),
+    ]
+    cands = _full_candidates(original + long)
     sel = select_baselines_from_validation(cands, out_path=tmp_path / "selection.json", expected_seeds=(11, 23))
+    orig = sel["original"]
     # constant: mean 0.75 < 0.8; accuracy tie -> NLL tie -> lexicographic config id
-    assert sel["principal"]["config_id"] == "dual_fixed__c=0.25"
-    assert sel["table_threshold"]["config_id"] == "table_threshold__h=2"
-    assert all(c["method_id"] != "sediment" for c in sel["principal_ranking"])
+    assert orig["principal"]["config_id"] == "dual_fixed__c=0.25"
+    assert orig["table_threshold"]["config_id"] == "table_threshold__h=2"
+    assert {c["method_id"] for c in orig["principal_ranking"]} == set(ORIGINAL_PRINCIPAL_FAMILIES)
+    assert not {"dual_fixed__c=0.05", "dual_fixed__c=0.07"} & {c["config_id"] for c in orig["principal_ranking"]}
+    assert orig["split"] == "validation" and "table_refute" not in orig and "dual_twopath_rule" not in orig
+    lng = sel["long"]
+    # accuracy tie at 0.72 -> NLL: dual_novelty wins; the extended dual_fixed grid is eligible
+    assert lng["principal"]["config_id"] == "dual_novelty__g_hi=0.35__g_lo=0.03"
+    assert [c["config_id"] for c in lng["principal_ranking"]][:2] == ["dual_novelty__g_hi=0.35__g_lo=0.03", "dual_fixed__c=0.07"]
+    assert all(c["method_id"] != "sediment_twopath" for c in lng["principal_ranking"])
+    assert lng["table_threshold"]["config_id"] == "table_threshold__h=1"
+    assert lng["table_refute"]["config_id"] == "table_refute__h=8"  # accuracy tie -> config_id (no NLL)
+    assert lng["dual_twopath_rule"]["config_id"] == "dual_twopath_rule__h=8"  # accuracy tie -> NLL
+    assert lng["split"] == "validation_long" and lng["window"] == "final quarter [3L/4, L)"
+    assert selected_config_ids(sel) == sorted({
+        "dual_fixed__c=0.25", "table_threshold__h=2", "dual_novelty__g_hi=0.35__g_lo=0.03", "table_threshold__h=1",
+        "table_refute__h=8", "dual_twopath_rule__h=8",
+    })
+    assert selection_pool(sel, "long") is sel["long"]
     assert select_baselines_from_validation(cands, out_path=tmp_path / "selection.json", expected_seeds=(11, 23)) == sel
     changed = [dict(c, stable_accuracy_macro=0.95) if c["config_id"] == "dual_threshold__h=2" else c for c in cands]
     with pytest.raises(FileExistsError):
         select_baselines_from_validation(changed, out_path=tmp_path / "selection.json", expected_seeds=(11, 23))
-    with pytest.raises(ValueError):
+    with pytest.raises(SelectionGateError, match=r"validation\|dual_trainable_constant\|37"):
         select_baselines_from_validation(cands, out_path=tmp_path / "other.json", expected_seeds=(11, 23, 37))
+    only_validation = [c for c in cands if c["split"] == "validation"]
+    with pytest.raises(SelectionGateError, match="refusing to seal"):  # each selection needs its own validation scores
+        select_baselines_from_validation(only_validation, out_path=tmp_path / "only_original.json", expected_seeds=(11, 23))
+    with pytest.raises(ValueError, match="unknown split"):
+        select_baselines_from_validation([dict(c, split="pilot_eval") for c in cands], out_path=tmp_path / "bad.json",
+                                         expected_seeds=(11, 23))
+    assert not (tmp_path / "other.json").exists() and not (tmp_path / "only_original.json").exists()
+
+
+@pytest.mark.parametrize(("split", "config_id", "seed"), [
+    ("validation", "dual_fixed__c=0.05", None),  # extended grid point, needed on both splits
+    ("validation_long", "dual_novelty__g_hi=0.5__g_lo=0.08", None),
+    ("validation", "table_refute__h=12", None),
+    ("validation_long", "dual_twopath_rule__h=7", None),
+    ("validation_long", "dual_trainable_constant", 23),
+])
+def test_selection_refuses_to_seal_an_incomplete_candidate_set(tmp_path, split, config_id, seed):
+    full = _full_candidates()
+    sel = select_baselines_from_validation(full, out_path=tmp_path / "full.json", expected_seeds=(11, 23))
+    assert sel["long"]["principal"]["config_id"]
+    partial = [c for c in full if (c["split"], c["config_id"], c["seed"]) != (split, config_id, seed)]
+    assert len(partial) == len(full) - 1
+    with pytest.raises(SelectionGateError, match="refusing to seal"):
+        select_baselines_from_validation(partial, out_path=tmp_path / "partial.json", expected_seeds=(11, 23))
+    assert not (tmp_path / "partial.json").exists()
+
+
+def test_selection_pool_reads_protocol_1_0_0_selections():
+    legacy = {"principal": {"config_id": "dual_fixed__c=0.03"}, "table_threshold": {"config_id": "table_threshold__h=12"}}
+    assert selection_pool(legacy, "original") is legacy
+    assert selected_config_ids(legacy) == ["dual_fixed__c=0.03", "table_threshold__h=12"]
+    with pytest.raises(KeyError):
+        selection_pool(legacy, "long")
 
 
 def test_selection_gate_blocks_confirm_test_until_selection(environments, model_factory, tmp_path):
@@ -303,15 +428,15 @@ def test_selection_gate_blocks_confirm_test_until_selection(environments, model_
     write_json_atomic(tmp_path / "protocol.json", protocol)
     with pytest.raises(SelectionGateError):
         evaluate_natural_episodes(model, eps, ctx=ctx, **kw)  # protocol alone is not enough
-    cands = [{"method_id": "dual_fixed", "config_id": "dual_fixed__c=0.25", "seed": None, "stable_accuracy_macro": 0.5, "stable_nll_macro": 1.0}]
-    select_baselines_from_validation(cands, out_path=tmp_path / "selection.json", protocol=protocol)
+    select_baselines_from_validation(_full_candidates(), out_path=tmp_path / "selection.json", expected_seeds=(11, 23),
+                                     protocol=protocol)
     assert load_verified_selection(tmp_path)["protocol_sha256"] == protocol["protocol_sha256"]
     assert evaluate_natural_episodes(model, eps, ctx=ctx, **kw).episode_records
     for split in ("confirm_ood_long_bursts", "diagnostic_confirm"):
         with pytest.raises(SelectionGateError):
             evaluate_natural_episodes(model, eps, ctx=EvalContext("run", tmp_path / "empty", split, "smoke"), **kw)
     tampered = read_json(tmp_path / "selection.json")
-    tampered["principal"]["config_id"] = "dual_fixed__c=1"
+    tampered["original"]["principal"]["config_id"] = "dual_fixed__c=1"
     write_json_atomic(tmp_path / "selection.json", tampered)
     with pytest.raises(SelectionGateError):
         evaluate_natural_episodes(model, eps, ctx=ctx, **kw)
@@ -327,3 +452,30 @@ def test_failure_recorder(tmp_path):
     assert rows == [rec] and rec["exception_type"] == "FloatingPointError" and "nan loss" in rec["traceback_tail"]
     with pytest.raises(ValueError):
         record_failure(tmp_path, run_id="r", failure_class="other", method_id=None, config_id=None, seed=None, stage="x", exc=ValueError())
+
+
+def test_done_records_provenance_and_old_done_files_stay_valid(smoke4, tmp_path):
+    out = tmp_path / "unit"
+    source = {"git_commit": "0123abc", "git_dirty": False}
+    res = train_model(smoke4, "dual_trainable_constant", 11, out, source=source)
+    prov = read_json(out / ".done")["provenance"]
+    assert prov["git_commit"] == "0123abc" and prov["git_dirty"] is False
+    assert prov["torch_threads"] == torch.get_num_threads() and prov["device"] == "cpu" and prov["wall_s"] > 0
+    assert res.provenance == prov
+    assert train_model(smoke4, "dual_trainable_constant", 11, out).provenance == prov  # read back, not retrained
+
+    done = read_json(out / ".done")
+    write_json_atomic(out / ".done", {k: v for k, v in done.items() if k != "provenance"})  # written before provenance
+    assert train_model(smoke4, "dual_trainable_constant", 11, out).provenance == {}
+    write_json_atomic(out / ".done", dict(done, seed=23))
+    with pytest.raises(CheckpointError, match="different configuration"):
+        train_model(smoke4, "dual_trainable_constant", 11, out)
+
+
+def test_resumed_training_sums_wall_time(smoke4, tmp_path):
+    part = tmp_path / "part"
+    train_model(smoke4, "sediment", 11, part, max_batches=2)
+    first = torch.load(part / "checkpoints/last.pt", weights_only=True)["train_wall_s"]
+    assert first > 0
+    resumed = train_model(smoke4, "sediment", 11, part, resume_from=part / "checkpoints/last.pt")
+    assert resumed.completed and resumed.provenance["wall_s"] > first

@@ -28,6 +28,10 @@ _DRAW_CHUNK = 250  # draws per vectorized block; fixed so results do not depend 
 H1_THRESHOLD_PP = 2.0
 H2_RETENTION_THRESHOLD_PP = 2.0
 H2_DELAY_MARGIN = 1.0
+# Protocol 1.1.0 (amendment section 5).
+H3_MIN_EFFECT_PP = 1.0
+EQUIVALENCE_MARGIN_PP = 2.0
+H4_FINAL_QUARTER_HORIZONS: tuple[int, ...] = (4096, 16384)
 
 
 @dataclass(frozen=True, eq=False)
@@ -356,20 +360,49 @@ def paired_bootstrap(
 
 
 # ---------------------------------------------------------------------------
-# Hypothesis decisions (FINAL_PLAN.md 1.1)
+# Hypothesis decisions (FINAL_PLAN.md 1.1; amendment 1.1.0, section 5)
 # ---------------------------------------------------------------------------
+#
+# Statuses: ``supported``, ``not_supported``, ``incomplete`` (research.md 9), plus
+# ``practically_inconclusive`` (positive interval below the minimum effect),
+# ``not_evaluated_h1_not_supported`` (H4 of 1.1.0 is conditional on H1),
+# ``practically_equivalent`` / ``not_shown_equivalent`` (equivalence margin), and
+# ``descriptive`` (a reported difference without a decision threshold, H1-rule of 1.1.0).
+#
+# ``missing_records`` lists every expected (method, config, seed, stratum, episode)
+# record of the endpoint that is absent. The caller computes it against the manifest;
+# a record with zero queries in its stratum is present. Any absence makes the decision
+# ``incomplete``.
+
+INCOMPLETE = "incomplete"
+PRACTICALLY_INCONCLUSIVE = "practically_inconclusive"
+H4_NOT_EVALUATED = "not_evaluated_h1_not_supported"
+DESCRIPTIVE = "descriptive"
+DECISION_STATUSES: tuple[str, ...] = (
+    "supported", "not_supported", INCOMPLETE, PRACTICALLY_INCONCLUSIVE, H4_NOT_EVALUATED,
+    "practically_equivalent", "not_shown_equivalent", DESCRIPTIVE,
+)
 
 
 def _missing_seeds(result: BootstrapResult, expected_seeds: Iterable[int]) -> list[int]:
-    """Expected seeds with fewer valid paired episodes than the most complete seed.
+    """Expected seeds absent from the comparison or with fewer valid paired episodes
+    than another seed.
 
-    Streams are shared across seeds, so every complete seed has the same valid
-    episodes; a smaller count means records of that seed (or of its paired
-    comparator seed) are missing.
+    Streams are shared across seeds, so validity differs between seeds only when
+    records of a seed (or of its paired comparator seed) are absent. This guard cannot
+    see an episode that is absent for every seed; ``missing_records`` covers that.
     """
     counts = result.valid_episodes_per_seed
     full = max(counts.values(), default=0)
     return sorted(s for s in expected_seeds if full == 0 or counts.get(str(s), 0) < full)
+
+
+def _completeness(results: Sequence[BootstrapResult], expected_seeds: Iterable[int],
+                  missing_records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    expected = list(expected_seeds)
+    seeds = sorted({s for r in results for s in _missing_seeds(r, expected)})
+    records = [dict(m) for m in missing_records]
+    return {"missing_seeds": seeds, "missing_records": records, "incomplete": bool(seeds or records)}
 
 
 def _summary(result: BootstrapResult) -> dict[str, Any]:
@@ -384,17 +417,71 @@ def _summary(result: BootstrapResult) -> dict[str, Any]:
     }
 
 
-def evaluate_h1(result: BootstrapResult, *, expected_seeds: Iterable[int], threshold_pp: float = H1_THRESHOLD_PP) -> dict[str, Any]:
-    """Primary: ``sediment - selected baseline >= threshold_pp`` and the 95% CI excludes 0.
-    ``incomplete`` if any expected confirmatory seed has no valid episode."""
-    missing = _missing_seeds(result, expected_seeds)
-    if missing:
-        status = "incomplete"
-    elif result.estimate is None or result.ci_low is None:
-        status = "incomplete"
+def _decision_fields(c: Mapping[str, Any]) -> dict[str, Any]:
+    """``missing_seeds`` always; ``missing_records`` only when a record is absent."""
+    out: dict[str, Any] = {"missing_seeds": c["missing_seeds"]}
+    if c["missing_records"]:
+        out["missing_records"] = c["missing_records"]
+    return out
+
+
+def evaluate_h1(
+    result: BootstrapResult,
+    *,
+    expected_seeds: Iterable[int],
+    missing_records: Sequence[Mapping[str, Any]],
+    threshold_pp: float = H1_THRESHOLD_PP,
+    hypothesis: str = "H1",
+    practically_inconclusive: bool = False,
+) -> dict[str, Any]:
+    """Primary: ``proposed - selected baseline >= threshold_pp`` and the 95% CI excludes 0.
+
+    With ``practically_inconclusive`` (protocol 1.1.0, amendment section 5) a CI above 0
+    with an estimate below ``threshold_pp`` is ``practically_inconclusive`` instead of
+    ``not_supported``."""
+    c = _completeness([result], expected_seeds, missing_records)
+    if c["incomplete"] or result.estimate is None or result.ci_low is None:
+        status = INCOMPLETE
+    elif result.ci_low <= 0:
+        status = "not_supported"
+    elif result.estimate_pp >= threshold_pp:
+        status = "supported"
     else:
-        status = "supported" if result.estimate_pp >= threshold_pp and result.ci_low > 0 else "not_supported"
-    return {"hypothesis": "H1", "status": status, "missing_seeds": missing, "threshold_pp": threshold_pp, **_summary(result)}
+        status = PRACTICALLY_INCONCLUSIVE if practically_inconclusive else "not_supported"
+    return {"hypothesis": hypothesis, "status": status, **_decision_fields(c), "threshold_pp": threshold_pp, **_summary(result)}
+
+
+def describe_difference(
+    result: BootstrapResult,
+    *,
+    expected_seeds: Iterable[int],
+    missing_records: Sequence[Mapping[str, Any]],
+    hypothesis: str,
+) -> dict[str, Any]:
+    """A reported difference with its 95% CI and no decision threshold (H1-rule of
+    protocol 1.1.0): ``descriptive``, or ``incomplete`` if an expected record is absent."""
+    c = _completeness([result], expected_seeds, missing_records)
+    status = INCOMPLETE if c["incomplete"] or result.estimate is None or result.ci_low is None else DESCRIPTIVE
+    return {"hypothesis": hypothesis, "status": status, **_decision_fields(c), **_summary(result)}
+
+
+def per_seed_differences(a: EpisodeMatrix, b: EpisodeMatrix) -> dict[str, float | None]:
+    """Mean of ``A - B`` over the episodes valid for both, per seed of ``A``. A
+    deterministic ``B`` (``seeds == (None,)``) is broadcast; learned methods pair by seed."""
+    if b.episode_ids != a.episode_ids:
+        raise ValueError("paired comparison needs identical episode ids in identical order")
+    if b.seeds == (None,):
+        values_b, valid_b = np.broadcast_to(b.value, a.value.shape), np.broadcast_to(b.valid, a.valid.shape)
+    elif b.seeds == a.seeds:
+        values_b, valid_b = b.value, b.valid
+    else:
+        raise ValueError(f"cannot pair seeds {a.seeds} with {b.seeds}; learned methods pair by matching seed")
+    valid = a.valid & valid_b
+    out: dict[str, float | None] = {}
+    for i, s in enumerate(a.seeds):
+        ok = valid[i]
+        out[str(s)] = float((a.value[i, ok] - values_b[i, ok]).mean()) if ok.any() else None
+    return out
 
 
 def evaluate_h2(
@@ -402,22 +489,22 @@ def evaluate_h2(
     delay: BootstrapResult,
     *,
     expected_seeds: Iterable[int],
+    missing_records: Sequence[Mapping[str, Any]],
     retention_threshold_pp: float = H2_RETENTION_THRESHOLD_PP,
     delay_margin: float = H2_DELAY_MARGIN,
 ) -> dict[str, Any]:
     """Temporary retention improves by ``>= 2 pp`` and restricted mean adaptation delay
     (``A - B``, in designated-key observations) is at most ``+1.0`` worse."""
-    expected = list(expected_seeds)
-    missing = sorted(set(_missing_seeds(retention, expected)) | set(_missing_seeds(delay, expected)))
-    if missing or retention.estimate is None or delay.estimate is None:
-        status = "incomplete"
+    c = _completeness([retention, delay], expected_seeds, missing_records)
+    if c["incomplete"] or retention.estimate is None or delay.estimate is None:
+        status = INCOMPLETE
     else:
         ok = retention.estimate_pp >= retention_threshold_pp and delay.estimate <= delay_margin
         status = "supported" if ok else "not_supported"
     return {
         "hypothesis": "H2",
         "status": status,
-        "missing_seeds": missing,
+        **_decision_fields(c),
         "retention_threshold_pp": retention_threshold_pp,
         "delay_margin": delay_margin,
         "temporary_retention": _summary(retention),
@@ -425,14 +512,31 @@ def evaluate_h2(
     }
 
 
-def evaluate_h3(result: BootstrapResult, *, expected_seeds: Iterable[int]) -> dict[str, Any]:
-    """``sediment - dual_instant`` on the primary endpoint with a positive 95% CI."""
-    missing = _missing_seeds(result, expected_seeds)
-    if missing or result.ci_low is None:
-        status = "incomplete"
+def evaluate_h3(
+    result: BootstrapResult,
+    *,
+    expected_seeds: Iterable[int],
+    missing_records: Sequence[Mapping[str, Any]],
+    min_effect_pp: float | None = None,
+    hypothesis: str = "H3",
+) -> dict[str, Any]:
+    """``proposed - ablation`` on the primary endpoint with a positive 95% CI.
+
+    With ``min_effect_pp`` (protocol 1.1.0) the estimate must also reach that size; a
+    positive interval with a smaller estimate is ``practically_inconclusive``."""
+    c = _completeness([result], expected_seeds, missing_records)
+    if c["incomplete"] or result.ci_low is None or result.estimate is None:
+        status = INCOMPLETE
+    elif result.ci_low <= 0:
+        status = "not_supported"
+    elif min_effect_pp is not None and result.estimate_pp < min_effect_pp:
+        status = PRACTICALLY_INCONCLUSIVE
     else:
-        status = "supported" if result.ci_low > 0 else "not_supported"
-    return {"hypothesis": "H3", "status": status, "missing_seeds": missing, **_summary(result)}
+        status = "supported"
+    out = {"hypothesis": hypothesis, "status": status, **_decision_fields(c), **_summary(result)}
+    if min_effect_pp is not None:
+        out["min_effect_pp"] = min_effect_pp
+    return out
 
 
 def evaluate_h4(
@@ -440,25 +544,40 @@ def evaluate_h4(
     later_windows: Mapping[str, BootstrapResult],
     *,
     expected_seeds: Iterable[int],
+    missing_records: Sequence[Mapping[str, Any]],
+    other_final_quarters: Mapping[str, BootstrapResult] | None = None,
+    h1_status: str | None = None,
     horizon_drop: Mapping[str, BootstrapResult] | None = None,
     idle_gap: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The advantage holds at the maximum horizon (positive 95% CI on the final
     quarter) and is not confined to early windows (positive point difference in every
     later stream window, e.g. ``Q2..Q4``). ``horizon_drop`` and idle-gap retention are
-    attached as descriptive characterization."""
-    missing = _missing_seeds(final_quarter_max, expected_seeds)
+    attached as descriptive characterization.
+
+    Protocol 1.1.0 adds ``other_final_quarters`` (each needs a positive 95% CI too,
+    e.g. the final quarter at 4,096 events) and ``h1_status``: H4 can be ``supported``
+    only if H1 is; otherwise its status is ``not_evaluated_h1_not_supported`` and the
+    numbers are still reported (``criteria_met``)."""
+    others = dict(other_final_quarters or {})
+    c = _completeness([final_quarter_max, *others.values(), *later_windows.values()], expected_seeds, missing_records)
     holds = final_quarter_max.ci_low is not None and final_quarter_max.ci_low > 0
+    holds_other = {name: r.ci_low is not None and r.ci_low > 0 for name, r in others.items()}
     late = {name: r.estimate for name, r in later_windows.items()}
     not_confined = bool(late) and all(v is not None and v > 0 for v in late.values())
-    if missing or final_quarter_max.ci_low is None:
-        status = "incomplete"
+    criteria = holds and all(holds_other.values()) and not_confined
+    if c["incomplete"] or final_quarter_max.ci_low is None or any(r.ci_low is None for r in others.values()):
+        status = INCOMPLETE
+    elif h1_status is not None and h1_status == INCOMPLETE:
+        status = INCOMPLETE
+    elif h1_status is not None and h1_status != "supported":
+        status = H4_NOT_EVALUATED
     else:
-        status = "supported" if holds and not_confined else "not_supported"
-    return {
+        status = "supported" if criteria else "not_supported"
+    out = {
         "hypothesis": "H4",
         "status": status,
-        "missing_seeds": missing,
+        **_decision_fields(c),
         "holds_at_max_horizon": holds,
         "not_confined_to_early_windows": not_confined,
         "final_quarter_max_horizon": _summary(final_quarter_max),
@@ -466,3 +585,29 @@ def evaluate_h4(
         "horizon_drop": {k: _summary(v) for k, v in (horizon_drop or {}).items()},
         "idle_gap": dict(idle_gap or {}),
     }
+    if others or h1_status is not None:
+        out["holds_at_other_horizons"] = holds_other
+        out["other_final_quarters"] = {k: _summary(v) for k, v in others.items()}
+        out["criteria_met"] = criteria
+        out["conditional_on_h1"] = h1_status is not None
+        out["h1_status"] = h1_status
+    return out
+
+
+def evaluate_equivalence(
+    result: BootstrapResult,
+    *,
+    expected_seeds: Iterable[int],
+    missing_records: Sequence[Mapping[str, Any]],
+    margin_pp: float,
+    hypothesis: str = "equivalence",
+) -> dict[str, Any]:
+    """``practically_equivalent`` if the 95% CI of ``A - B`` lies inside
+    ``[-margin_pp, +margin_pp]``; otherwise ``not_shown_equivalent``."""
+    c = _completeness([result], expected_seeds, missing_records)
+    if c["incomplete"] or result.ci_low is None:
+        status = INCOMPLETE
+    else:
+        lo, hi = result.ci_pp
+        status = "practically_equivalent" if -margin_pp <= lo and hi <= margin_pp else "not_shown_equivalent"
+    return {"hypothesis": hypothesis, "status": status, **_decision_fields(c), "margin_pp": margin_pp, **_summary(result)}

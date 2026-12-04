@@ -19,6 +19,11 @@ Checkpoints hold only tensors and plain Python values, so they load with
 ``torch.load(..., weights_only=True)``. Resume is supported only at batch
 boundaries: ``last.pt`` is written after every completed batch, and a checkpoint
 taken inside a batch (``segment_offset > 0``) is rejected for resume.
+
+A completed unit writes ``.done``: its identity (configuration and validation hashes,
+method, config id, seed) and its ``provenance`` (git commit and dirty flag given by the
+caller, torch thread count, device, training wall time summed over resumed
+invocations, finish time). Only the identity decides whether a ``.done`` matches.
 """
 
 from __future__ import annotations
@@ -28,8 +33,9 @@ import dataclasses
 import hashlib
 import logging
 import math
+import time
 import warnings
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,6 +82,7 @@ DONE_SENTINEL = ".done"
 TRAIN_METRICS = "train_metrics.jsonl"
 VALIDATION_METRICS = "validation_metrics.jsonl"
 VALIDATION_SPLIT = "validation"
+VALIDATION_LONG_SPLIT = "validation_long"
 DEVICE_CHOICES = ("auto", "cpu", "cuda", "mps")
 
 
@@ -160,6 +167,26 @@ def validation_episodes(config: ExperimentConfig) -> list[EpisodeData]:
     ]
 
 
+def validation_long_episodes(config: ExperimentConfig) -> list[EpisodeData]:
+    """The fixed long validation episodes (split ``validation_long``, main environment;
+    amendment 1.1.0, section 4). Used only for deterministic-baseline selection."""
+    ev = config.evaluation
+    if not ev.has_validation_long:
+        raise ValueError(f"protocol {config.protocol_version} has no validation_long episodes")
+    env = config.main_environment
+    return [
+        generate_episode(env, ev.validation_long_length, master_seed=config.master_seed, split=VALIDATION_LONG_SPLIT, episode_index=i)
+        for i in range(ev.validation_long_episodes)
+    ]
+
+
+def final_quarter_window(length: int) -> tuple[int, int]:
+    """``[3L/4, L)``: the window scored on ``validation_long`` streams."""
+    if length % 4:
+        raise ValueError(f"length {length} is not divisible by 4")
+    return 3 * length // 4, length
+
+
 def full_episode_bptt(training: TrainingConfig, length: int = 256) -> TrainingConfig:
     """Full-episode BPTT variant: one segment spans the whole training episode."""
     return dataclasses.replace(training, train_lengths=(length,), seg_len=length)
@@ -220,12 +247,18 @@ def assert_warmup(collated: CollatedEpisodes, K: int) -> None:
         raise AssertionError(f"every stream must start with 2K = {2 * K} OBSERVE events")
 
 
-def evaluate_validation(model: OnlineMemory, collated: CollatedEpisodes, device: torch.device | str = "cpu") -> dict[str, Any]:
+def evaluate_validation(
+    model: OnlineMemory, collated: CollatedEpisodes, device: torch.device | str = "cpu", *, window: tuple[int, int] | None = None
+) -> dict[str, Any]:
     """Validation scores from zero state in eval mode under ``torch.no_grad()``.
 
     Returns episode-macro and query-weighted micro accuracy and NLL for stable and
-    current queries. The parameter checksum must be unchanged by the pass.
+    current queries. The model always runs over the whole stream; ``window = (start,
+    end)`` scores only queries at event indices in ``[start, end)`` (default: every
+    query). The parameter checksum must be unchanged by the pass.
     """
+    if window is not None and not 0 <= window[0] < window[1] <= collated.length:
+        raise ValueError(f"window {window} is not inside [0, {collated.length}]")
     method_id = model.method_id
     run_device = _run_device(model, method_id, torch.device(device))
     if MODEL_ROSTER[method_id].family == "symbolic":
@@ -244,13 +277,14 @@ def evaluate_validation(model: OnlineMemory, collated: CollatedEpisodes, device:
     logits_np = logits.detach().to(torch.float64).cpu().numpy()
     kind = collated.kind.numpy()
     target = collated.private.target.numpy()
-    out: dict[str, Any] = {"parameter_checksum": after, "episodes": collated.batch_size}
+    start, end = window if window is not None else (0, collated.length)
+    out: dict[str, Any] = {"parameter_checksum": after, "episodes": collated.batch_size, "window": [start, end]}
     for qname, qkind in (("stable", QUERY_STABLE), ("current", QUERY_CURRENT)):
         acc_eps, nll_eps = [], []
         acc_num = nll_num = 0.0
         count = 0
         for b in range(collated.batch_size):
-            rows = np.flatnonzero(kind[b] == qkind)
+            rows = np.flatnonzero(kind[b, start:end] == qkind) + start
             if rows.size == 0:
                 continue
             s = score_logits(logits_np[b, rows], target[b, rows], probabilistic=probabilistic)
@@ -367,6 +401,9 @@ class TrainResult:
     counters: dict[str, int]
     determinism: dict[str, Any]
     lr: float
+    # ``.done`` provenance of a completed unit (``{}`` while incomplete or for a
+    # ``.done`` written before provenance was recorded).
+    provenance: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 class Trainer:
@@ -382,6 +419,7 @@ class Trainer:
         device: torch.device | str = "cpu",
         lr: float | None = None,
         val_episodes: Sequence[EpisodeData] | None = None,
+        source: Mapping[str, Any] | None = None,
     ) -> None:
         spec = MODEL_ROSTER.get(method_id)
         if spec is None or not spec.learned:
@@ -406,6 +444,12 @@ class Trainer:
         t = self.training
         self.optimizer = torch.optim.AdamW(params, lr=self.lr, betas=t.betas, eps=t.eps, weight_decay=t.weight_decay)
         self.progress = _Progress()
+        # Code state of the training (``git_commit``, ``git_dirty``), given by the caller.
+        self.source = {"git_commit": None, "git_dirty": None, **dict(source or {})}
+        # Wall time of earlier invocations (from ``last.pt``); ``None`` if a resumed
+        # checkpoint did not record it, so the total is unknown.
+        self._wall_before: float | None = 0.0
+        self._t_start = time.perf_counter()
 
     # -- paths -------------------------------------------------------------
 
@@ -415,6 +459,7 @@ class Trainer:
         return self.out_dir / name
 
     def _done_payload(self) -> dict[str, Any]:
+        """Identity of a completed unit; ``.done`` holds it and the ``provenance``."""
         return {
             "config_hash": self.config_hash,
             "manifest_hash": self.val_manifest_hash,
@@ -422,6 +467,19 @@ class Trainer:
             "method_id": self.method_id,
             "config_id": self.config_id,
             "seed": self.seed,
+        }
+
+    def _wall_s(self) -> float | None:
+        """Training wall time over every invocation (``None`` if an earlier one is unknown)."""
+        return None if self._wall_before is None else self._wall_before + (time.perf_counter() - self._t_start)
+
+    def _provenance(self) -> dict[str, Any]:
+        return {
+            **self.source,
+            "torch_threads": torch.get_num_threads(),
+            "device": str(self.device),
+            "wall_s": self._wall_s(),
+            "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
     # -- checkpoints -------------------------------------------------------
@@ -447,6 +505,7 @@ class Trainer:
             "best_step": p.best_step,
             "counters": p.counters(),
             "rng_state": _rng_state(),
+            "train_wall_s": self._wall_s(),
         }
 
     def _save(self, kind: str) -> None:
@@ -468,6 +527,7 @@ class Trainer:
         p.best_val_nll, p.best_step = ckpt["best_val_nll"], ckpt["best_step"]
         for k, v in ckpt["counters"].items():
             setattr(p, k, v)
+        self._wall_before = ckpt.get("train_wall_s")  # absent in checkpoints written before it was recorded
         # Reconcile logs: drop records of batches the checkpoint has not completed.
         for name in (TRAIN_METRICS, VALIDATION_METRICS):
             rows = read_jsonl(self.path(name))
@@ -578,10 +638,13 @@ class Trainer:
         batch boundary, leaving a resumable ``last.pt``)."""
         done = self.path(DONE_SENTINEL)
         if done.exists():
-            if read_json(done) != self._done_payload():
+            recorded = read_json(done)
+            if {k: recorded.get(k) for k in self._done_payload()} != self._done_payload():
                 raise CheckpointError(f"{done} belongs to a different configuration")
             final = load_checkpoint(self.path("final"), method_id=self.method_id, config_id=self.config_id)
-            return self._result(final["step"], final["batch_idx"], final["best_step"], final["best_val_nll"], True, final["counters"], {})
+            return self._result(final["step"], final["batch_idx"], final["best_step"], final["best_val_nll"], True, final["counters"], {},
+                                recorded.get("provenance", {}))
+        self._t_start = time.perf_counter()
         with deterministic_algorithms() as det:
             if resume_from is not None:
                 self._resume(resume_from)
@@ -600,13 +663,15 @@ class Trainer:
                 if self.progress.step < max_steps:
                     self._save("last")
             completed = self.progress.step >= max_steps
+            provenance: dict[str, Any] = {}
             if completed:
                 self._save("final")
-                write_json_atomic(done, self._done_payload())
+                provenance = self._provenance()
+                write_json_atomic(done, {**self._done_payload(), "provenance": provenance})
         p = self.progress
-        return self._result(p.step, p.batch_idx, p.best_step, p.best_val_nll, completed, p.counters(), det)
+        return self._result(p.step, p.batch_idx, p.best_step, p.best_val_nll, completed, p.counters(), det, provenance)
 
-    def _result(self, step, batches, best_step, best_nll, completed, counters, det) -> TrainResult:
+    def _result(self, step, batches, best_step, best_nll, completed, counters, det, provenance) -> TrainResult:
         return TrainResult(
             method_id=self.method_id,
             config_id=self.config_id,
@@ -620,6 +685,7 @@ class Trainer:
             counters=dict(counters),
             determinism=dict(det),
             lr=self.lr,
+            provenance=dict(provenance),
         )
 
 
@@ -634,7 +700,9 @@ def train_model(
     resume_from: str | Path | None = None,
     max_batches: int | None = None,
     val_episodes: Sequence[EpisodeData] | None = None,
+    source: Mapping[str, Any] | None = None,
 ) -> TrainResult:
-    """Train one learned method for one seed (see module docstring)."""
-    trainer = Trainer(config, method_id, seed, out_dir, device=device, lr=lr, val_episodes=val_episodes)
+    """Train one learned method for one seed (see module docstring). ``source`` is the
+    code state (``git_commit``, ``git_dirty``) recorded in the ``.done`` provenance."""
+    trainer = Trainer(config, method_id, seed, out_dir, device=device, lr=lr, val_episodes=val_episodes, source=source)
     return trainer.run(resume_from=resume_from, max_batches=max_batches)

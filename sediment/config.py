@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from sediment import PROTOCOL_VERSION, SCHEMA_VERSION
+from sediment import ORIGINAL_PROTOCOL_VERSION, SCHEMA_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 
 KEY_MODES = ("random_unit", "orthogonal_qr", "clustered")
 # Idle-gap lengths G of research.md 8.3 (gap 0 is the paired no-gap control).
@@ -281,6 +281,10 @@ class EvalConfig:
     # Evaluate every principal-family grid configuration on the targeted suite to trace
     # the retention vs adaptation-delay trade-off curve.
     tradeoff_grid: bool = True
+    # Long validation streams (amendment 1.1.0, section 4): split ``validation_long``,
+    # main environment. 0 episodes means the section does not exist (protocol 1.0.0).
+    validation_long_episodes: int = 0
+    validation_long_length: int | None = None
 
     def __post_init__(self) -> None:
         w = "evaluation"
@@ -330,11 +334,25 @@ class EvalConfig:
         object.__setattr__(self, "idle_gap_lengths", gaps)
         if not isinstance(self.tradeoff_grid, bool):
             raise ConfigError(f"{w}.tradeoff_grid: expected bool, got {self.tradeoff_grid!r}")
+        _int(self.validation_long_episodes, f"{w}.validation_long_episodes", minimum=0)
+        if (self.validation_long_episodes > 0) != (self.validation_long_length is not None):
+            raise ConfigError(f"{w}: validation_long_episodes > 0 and validation_long_length must be set together")
+        if self.validation_long_length is not None:
+            _int(self.validation_long_length, f"{w}.validation_long_length", minimum=4)
+            if self.validation_long_length % 4:
+                raise ConfigError(f"{w}.validation_long_length: must be divisible by 4 (final-quarter window)")
+
+    @property
+    def has_validation_long(self) -> bool:
+        return self.validation_long_episodes > 0
 
     def to_dict(self) -> dict[str, Any]:
         out = dataclasses.asdict(self)
         for key in ("horizons", "ood_environments", "ood_horizons", "orthogonal_horizons", "idle_gap_lengths"):
             out[key] = list(out[key])
+        # Absent under protocol 1.0.0: omitting them keeps the hashes of 1.0.0 configurations.
+        if not self.has_validation_long:
+            del out["validation_long_episodes"], out["validation_long_length"]
         return out
 
 
@@ -364,11 +382,26 @@ class ExperimentConfig:
     evaluation: EvalConfig
     budget: BudgetConfig
     environments: tuple[EnvironmentConfig, ...]
+    # Repository-relative path of the registered protocol amendment; required for every
+    # protocol after 1.0.0 and equal to ``amendments/<protocol_version>.md``.
+    amendment: str | None = None
 
     def __post_init__(self) -> None:
         _name(self.name, "name")
-        if self.protocol_version != PROTOCOL_VERSION:
-            raise ConfigError(f"protocol_version: expected {PROTOCOL_VERSION!r}, got {self.protocol_version!r}")
+        if self.protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            raise ConfigError(f"protocol_version: expected one of {SUPPORTED_PROTOCOL_VERSIONS}, got {self.protocol_version!r}")
+        amended = self.protocol_version != ORIGINAL_PROTOCOL_VERSION
+        if amended:
+            expected = f"amendments/{self.protocol_version}.md"
+            if self.amendment != expected:
+                raise ConfigError(f"amendment: protocol {self.protocol_version} requires {expected!r}, got {self.amendment!r}")
+            if not self.evaluation.has_validation_long:
+                raise ConfigError(f"evaluation: protocol {self.protocol_version} requires validation_long_episodes and validation_long_length")
+        else:
+            if self.amendment is not None:
+                raise ConfigError(f"amendment: protocol {self.protocol_version} has no amendment")
+            if self.evaluation.has_validation_long:
+                raise ConfigError(f"evaluation: protocol {self.protocol_version} has no validation_long section")
         _int(self.master_seed, "master_seed", minimum=0)
         _name(self.environment, "environment")
         envs = tuple(sorted(self.environments, key=lambda e: e.name))
@@ -392,6 +425,8 @@ class ExperimentConfig:
         for length in self.training.train_lengths:
             main.validate_horizon(length)
         main.validate_horizon(ev.validation_length)
+        if ev.validation_long_length is not None:
+            main.validate_horizon(ev.validation_long_length)
         for h in ev.horizons:
             main.validate_horizon(h)
         for name in ev.ood_environments:
@@ -417,7 +452,7 @@ class ExperimentConfig:
         return self.env(self.environment)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
             "protocol_version": self.protocol_version,
@@ -428,6 +463,9 @@ class ExperimentConfig:
             "budget": self.budget.to_dict(),
             "environments": {e.name: e.to_dict() for e in self.environments},
         }
+        if self.amendment is not None:  # absent under protocol 1.0.0 (hash unchanged)
+            out["amendment"] = self.amendment
+        return out
 
     def config_hash(self) -> str:
         return sha256_hex(canonical_json(self.to_dict()))
@@ -492,6 +530,7 @@ def load_environments(path: str | Path) -> dict[str, EnvironmentConfig]:
 
 
 _EXPERIMENT_TOP_LEVEL = ("schema_version", "name", "protocol_version", "master_seed", "environment", "training", "evaluation", "budget")
+_EXPERIMENT_OPTIONAL = ("amendment",)
 
 
 def experiment_config_from_dict(
@@ -501,7 +540,7 @@ def experiment_config_from_dict(
     missing = sorted(set(_EXPERIMENT_TOP_LEVEL) - set(data))
     if missing:
         raise ConfigError(f"experiment: missing required field(s) {missing}")
-    unknown = sorted(set(data) - set(_EXPERIMENT_TOP_LEVEL))
+    unknown = sorted(set(data) - set(_EXPERIMENT_TOP_LEVEL) - set(_EXPERIMENT_OPTIONAL))
     if unknown:
         raise ConfigError(f"experiment: unknown field(s) {unknown}")
     if data["schema_version"] != SCHEMA_VERSION:
@@ -528,6 +567,7 @@ def experiment_config_from_dict(
         evaluation=evaluation,
         budget=budget,
         environments=tuple(environments[name] for name in sorted(referenced)),
+        amendment=data.get("amendment"),
     )
 
 

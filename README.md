@@ -33,7 +33,8 @@ python -m sediment.cli train --config configs/pilot.yaml --model sediment --seed
 python -m sediment.cli tune --config configs/pilot.yaml --out artifacts/pilot/baselines
 python -m sediment.cli run --config configs/pilot.yaml --out artifacts/pilot
 python -m sediment.cli report --input artifacts/pilot --out artifacts/pilot/report
-python -m sediment.cli freeze --config configs/confirm.yaml --pilot artifacts/pilot --out artifacts/confirm/protocol.json
+python -m sediment.cli report --input artifacts/pilot-1.1.0 --out artifacts/pilot-1.1.0/report  # must exist before freeze
+python -m sediment.cli freeze --config configs/confirm.yaml --pilot artifacts/pilot-1.1.0 --out artifacts/confirm/protocol.json
 python -m sediment.cli run --config configs/confirm.yaml --protocol artifacts/confirm/protocol.json --out artifacts/confirm
 python -m sediment.cli report --input artifacts/confirm --out artifacts/confirm/report
 ```
@@ -127,15 +128,16 @@ scripts/della_sync.sh --dry-run       # show what would be sent
 ```
 
 On Della, submit any CLI command through the Slurm wrapper.
-It installs the package in editable mode without network access and runs `python -m sediment.cli` with the given arguments.
+It puts the repository on `PYTHONPATH` and runs `python -m sediment.cli` with the given arguments; it installs nothing.
 
 ```bash
 sbatch scripts/della_run.slurm profile --config configs/pilot.yaml --device cpu --threads 1
 sbatch scripts/della_run.slurm run --config configs/pilot.yaml --out artifacts/pilot --device cpu --threads 1
-sbatch --partition=gpu --gres=gpu:a100:1 --constraint=a100 scripts/della_run.slurm run --config configs/pilot.yaml --out artifacts/pilot --device cuda
+sbatch --gres=gpu:1 --constraint=a100 scripts/della_run.slurm run --config configs/pilot.yaml --out artifacts/pilot --device cuda
 ```
 
-The default job uses the `cpu` partition with `--constraint=icelake`, 8 CPUs and 32 GB.
+The default job is a CPU job with `--constraint=icelake`, 1 CPU, 32 GB and 8 hours.
+For a GPU job, request the GPU and do not name a partition: Della rejects an explicit `gpu` or `gputest` partition and picks it from the request.
 Use `--constraint=genoa` for the other CPU node type, but keep one constraint for the manifest, freeze, confirmatory run and report.
 `run` resumes after a time limit; submit the same command again.
 

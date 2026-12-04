@@ -674,6 +674,44 @@ def gate_episode_records(
     return out
 
 
+def never_changed_share(episodes: Iterable[EpisodeData], window: tuple[int, int] | None = None) -> dict[str, Any]:
+    """Share of stable queries whose key had no permanent change before the query
+    (private ``perm_change_obs_age < 0``), pooled over episodes. ``window`` restricts
+    the count to queries with event index in ``[start, end)``."""
+    num = den = 0
+    for ep in episodes:
+        sel = ep.kind == QUERY_STABLE
+        if window is not None:
+            idx = np.arange(ep.length)
+            sel &= (idx >= window[0]) & (idx < window[1])
+        num += int((sel & (ep.private_array("perm_change_obs_age") < 0)).sum())
+        den += int(sel.sum())
+    return {"numerator": num, "denominator": den, "value": num / den if den else None}
+
+
+def mix_episode_records(
+    ctx: RecordContext,
+    *,
+    episode_id: str,
+    stream_hashes: Mapping[int, str],
+    mix: np.ndarray,
+    observe: np.ndarray,
+    classes: np.ndarray,
+    horizons: Sequence[int],
+) -> list[dict[str, Any]]:
+    """Mean source mix ``a`` of the two-path memory (``mix_mean``) over all observations
+    and per transition class, for each horizon prefix of one episode."""
+    out = []
+    for H in horizons:
+        obs = observe[:H]
+        common = dict(episode_id=episode_id, horizon=H, window_start=0, window_end=H, stream_hash=stream_hashes[H])
+        strata = [("observe/all", obs)] + [(f"gate_class/{name}", obs & (classes[:H] == c)) for c, name in enumerate(GATE_CLASSES)]
+        for stratum, sel in strata:
+            out.append(ctx.record(metric_name="mix_mean", numerator=exact_sum(mix[:H][sel]), denominator=int(sel.sum()),
+                                  stratum=stratum, **common))
+    return out
+
+
 class GateEvidenceAccumulator:
     """Pooled gate value by (transition class, evidence bin ``round(r_new)``, observed
     agreement ``m_f >= 0.5``) for Figure 5. Features come from the diagnostic ``z``,

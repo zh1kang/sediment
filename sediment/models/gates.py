@@ -1,9 +1,12 @@
-"""Slow-write gates for the dual-bank memory (research.md 4.5, 5.1, 5.4).
+"""Slow-write gates for the dual-bank memory (research.md 4.5, 5.1, 5.4) and the
+two-path memory (amendment 1.1.0, sections 2.1-2.3).
 
-Every gate maps the observation features ``z: [B, 7]`` and the evidence estimate
-``r_new: [B, 1]`` to a write strength ``g: [B, 1]`` in ``[0, 1]``. ``reads_evidence``
-states whether the gate's output can depend on the evidence trace ``E``; the memory
-uses it to report ``E`` as allocated-but-unused state.
+Every ``Gate`` maps the observation features ``z: [B, 7]`` and the evidence estimate
+``r_new: [B, 1]`` to a write strength ``g: [B, 1]`` in ``[0, 1]``. Every
+``TwoPathGate`` maps ``z: [B, 8]`` (the 7 features and ``clip(<f_old, s>, 0, 1)``)
+and ``r_new`` to ``(g, a)``: write strength and source mix, both ``[B, 1]`` in
+``[0, 1]``. ``reads_evidence`` states whether the gate's output can depend on the
+evidence trace ``E``; the memory uses it to report ``E`` as allocated-but-unused state.
 """
 
 from __future__ import annotations
@@ -18,12 +21,18 @@ from torch import Tensor, nn
 
 from sediment.models.evidence import (
     EVIDENCE_FEATURE_INDEX,
+    FAST_SLOW_AGREEMENT_INDEX,
     NUM_FEATURES,
+    NUM_TWO_PATH_FEATURES,
     SLOW_FEATURE_INDICES,
 )
 
 GATE_HIDDEN = 32
 INITIAL_WRITE = 0.25
+INITIAL_MIX = 0.05
+# Cut points of the hand rules on bounded features (amendment 1.1.0, section 2.3).
+COLD_SLOW_MAX = 0.3
+AGREEMENT_CUT = 0.5
 FINAL_WEIGHT_STD = 0.01
 # float32 orthogonal-key runs leave r_new up to ~1.5e-5 below an integer run length;
 # the tolerance keeps the threshold decision equal to the exact integer comparison.
@@ -31,6 +40,8 @@ THRESHOLD_TOL = 1e-3
 
 DUAL_INSTANT_MASK: tuple[int, ...] = (EVIDENCE_FEATURE_INDEX,)
 NO_SLOW_FEATURES_MASK: tuple[int, ...] = SLOW_FEATURE_INDICES
+TWO_PATH_NO_FEATURE_MASK: tuple[int, ...] = (FAST_SLOW_AGREEMENT_INDEX,)
+TWO_PATH_NO_EVIDENCE_MASK: tuple[int, ...] = (EVIDENCE_FEATURE_INDEX,)
 
 
 def logit(p: float) -> float:
@@ -153,6 +164,25 @@ class ThresholdGate(Gate):
         return f"h={self.h}, tol={self.tol}"
 
 
+class NoveltyGate(Gate):
+    """``dual_novelty``: ``g = g_hi`` if ``z[:, 0] < 0.5`` (the observed value differs
+    from the fast read), else ``g = g_lo``. Reads only the fast bank."""
+
+    def __init__(self, g_hi: float, g_lo: float) -> None:
+        super().__init__()
+        for name, value in (("g_hi", g_hi), ("g_lo", g_lo)):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {value}")
+        self.g_hi, self.g_lo = float(g_hi), float(g_lo)
+
+    def forward(self, z: Tensor, r_new: Tensor) -> Tensor:
+        changed = z[:, 0:1] < AGREEMENT_CUT
+        return torch.where(changed, torch.full_like(z[:, 0:1], self.g_hi), torch.full_like(z[:, 0:1], self.g_lo))
+
+    def extra_repr(self) -> str:
+        return f"g_hi={self.g_hi}, g_lo={self.g_lo}"
+
+
 class MeanWriteMatchedGate(Gate):
     """Eval-only ``sediment_mean_write_matched``: frozen validation mean gate value."""
 
@@ -167,6 +197,85 @@ class MeanWriteMatchedGate(Gate):
 
     def extra_repr(self) -> str:
         return f"mean_g={self.mean_g}"
+
+
+class TwoPathGate(nn.Module):
+    """Base of the two-path gates: ``forward(z [B, 8], r_new [B, 1]) -> (g, a)``."""
+
+    reads_evidence: bool = False
+
+    def forward(self, z: Tensor, r_new: Tensor) -> tuple[Tensor, Tensor]:  # pragma: no cover - interface
+        raise NotImplementedError
+
+
+class TwoPathMLP(TwoPathGate):
+    """``sigmoid(Linear(8, 32) -> SiLU -> Linear(32, n_out))`` (amendment 1.1.0, 2.1-2.2).
+
+    ``mix=True``: two outputs ``(g, a)``, 354 trainable parameters. ``mix=False``
+    (``sediment_twopath_nomix``): one output ``g`` and ``a = 0``, 321 parameters.
+    Layer 0 keeps PyTorch's default initialization (seed it via the caller's RNG);
+    layer 2 weights are ``N(0, 0.01)``, biases ``logit(0.25)`` for ``g`` and
+    ``logit(0.05)`` for ``a``. ``zero_features`` lists feature indices replaced by zero
+    before the MLP (``nofeat``: ``(7,)``; ``noevid``: ``(4,)``).
+    """
+
+    def __init__(self, *, mix: bool = True, zero_features: Sequence[int] = ()) -> None:
+        super().__init__()
+        zero = tuple(sorted(set(int(i) for i in zero_features)))
+        if any(not 0 <= i < NUM_TWO_PATH_FEATURES for i in zero):
+            raise ValueError(f"feature indices must be in 0..{NUM_TWO_PATH_FEATURES - 1}, got {zero}")
+        self.mix = bool(mix)
+        self.zero_features = zero
+        n_out = 2 if self.mix else 1
+        self.net = nn.Sequential(nn.Linear(NUM_TWO_PATH_FEATURES, GATE_HIDDEN), nn.SiLU(), nn.Linear(GATE_HIDDEN, n_out))
+        with torch.no_grad():
+            nn.init.normal_(self.net[2].weight, mean=0.0, std=FINAL_WEIGHT_STD)
+            bias = [logit(INITIAL_WRITE), logit(INITIAL_MIX)][:n_out]
+            self.net[2].bias.copy_(torch.tensor(bias))
+        mask = torch.ones(NUM_TWO_PATH_FEATURES)
+        mask[list(zero)] = 0.0
+        self.register_buffer("feature_mask", mask, persistent=False)
+        self.reads_evidence = EVIDENCE_FEATURE_INDEX not in zero
+
+    def forward(self, z: Tensor, r_new: Tensor) -> tuple[Tensor, Tensor]:
+        out = torch.sigmoid(self.net(z * self.feature_mask))
+        g = out[:, 0:1]
+        a = out[:, 1:2] if self.mix else torch.zeros_like(g)
+        return g, a
+
+
+class TwoPathRuleGate(TwoPathGate):
+    """``dual_twopath_rule`` (amendment 1.1.0, section 2.3), first matching rule wins:
+
+    1. cold key (``z[6] = max_s < 0.3``): ``g = 1, a = 0``;
+    2. observed value is the slow winner (``z[1] = m_s > 0.5``): ``g = 1, a = 0``;
+    3. observed value differs from the slow and the previous fast winner, and the
+       previous fast winner differs from the slow winner (``m_s <= 0.5``,
+       ``z[0] = m_f <= 0.5``, ``z[7] <= 0.5``): commit the previous value, ``g = 1, a = 1``;
+    4. observed value repeats the fast winner (``m_f > 0.5``) and
+       ``r_new >= h - 1e-3``: ``g = 1, a = 0``;
+    5. otherwise hold: ``g = 0, a = 0``.
+    """
+
+    reads_evidence = True
+
+    def __init__(self, h: float, tol: float = THRESHOLD_TOL) -> None:
+        super().__init__()
+        self.h, self.tol = float(h), float(tol)
+
+    def forward(self, z: Tensor, r_new: Tensor) -> tuple[Tensor, Tensor]:
+        m_f, m_s, max_s = z[:, 0:1], z[:, 1:2], z[:, 6:7]
+        fast_is_slow = z[:, FAST_SLOW_AGREEMENT_INDEX : FAST_SLOW_AGREEMENT_INDEX + 1] > AGREEMENT_CUT
+        cold = max_s < COLD_SLOW_MAX
+        refresh = m_s > AGREEMENT_CUT
+        repeat = m_f > AGREEMENT_CUT
+        commit_previous = ~cold & ~refresh & ~repeat & ~fast_is_slow
+        commit_run = ~cold & ~refresh & repeat & (r_new >= self.h - self.tol)
+        write = cold | refresh | commit_previous | commit_run
+        return write.to(z.dtype), commit_previous.to(z.dtype)
+
+    def extra_repr(self) -> str:
+        return f"h={self.h}, tol={self.tol}"
 
 
 class ShuffleEvidenceContext:

@@ -45,7 +45,18 @@ from sediment.metrics import (
 from sediment.models import config_id
 from sediment.models.baselines import ChanceReference
 from sediment.models.bayes import floor_renormalize
-from sediment.statistics import EpisodeMatrix, evaluate_h1, evaluate_h2, evaluate_h3, paired_bootstrap
+from sediment.statistics import (
+    DECISION_STATUSES,
+    EpisodeMatrix,
+    describe_difference,
+    evaluate_equivalence,
+    evaluate_h1,
+    evaluate_h2,
+    evaluate_h3,
+    evaluate_h4,
+    paired_bootstrap,
+    per_seed_differences,
+)
 
 OBS, QC, QS = int(EventKind.OBSERVE), int(EventKind.QUERY_CURRENT), int(EventKind.QUERY_STABLE)
 NONE, NORMAL, PERM = int(TransitionKind.NONE), int(TransitionKind.NORMAL), int(TransitionKind.PERMANENT)
@@ -462,17 +473,17 @@ def test_hypothesis_decisions():
         return paired_bootstrap(EpisodeMatrix.from_values(values, seeds=seeds), EpisodeMatrix.from_values(np.zeros((1, values.shape[1]))), n_boot=500)
 
     good = result(np.full((2, 10), 0.05), (11, 23))
-    assert evaluate_h1(good, expected_seeds=(11, 23))["status"] == "supported"
-    assert evaluate_h1(good, expected_seeds=(11, 23, 37))["status"] == "incomplete"
+    assert evaluate_h1(good, expected_seeds=(11, 23), missing_records=())["status"] == "supported"
+    assert evaluate_h1(good, expected_seeds=(11, 23, 37), missing_records=())["status"] == "incomplete"
     small = result(np.full((2, 10), 0.01), (11, 23))
-    assert evaluate_h1(small, expected_seeds=(11, 23))["status"] == "not_supported"
-    assert evaluate_h3(small, expected_seeds=(11, 23))["status"] == "supported"
+    assert evaluate_h1(small, expected_seeds=(11, 23), missing_records=())["status"] == "not_supported"
+    assert evaluate_h3(small, expected_seeds=(11, 23), missing_records=())["status"] == "supported"
     delay = paired_bootstrap(EpisodeMatrix.from_values(np.full((2, 10), 5.5), seeds=(11, 23)),
                              EpisodeMatrix.from_values(np.full((1, 10), 5.0)), n_boot=100)
-    assert evaluate_h2(good, delay, expected_seeds=(11, 23))["status"] == "supported"
+    assert evaluate_h2(good, delay, expected_seeds=(11, 23), missing_records=())["status"] == "supported"
     slow = paired_bootstrap(EpisodeMatrix.from_values(np.full((2, 10), 7.0), seeds=(11, 23)),
                             EpisodeMatrix.from_values(np.full((1, 10), 5.0)), n_boot=100)
-    assert evaluate_h2(good, slow, expected_seeds=(11, 23))["status"] == "not_supported"
+    assert evaluate_h2(good, slow, expected_seeds=(11, 23), missing_records=())["status"] == "not_supported"
 
 
 def test_hypothesis_incomplete_when_a_paired_seed_is_missing_or_partial():
@@ -481,26 +492,105 @@ def test_hypothesis_incomplete_when_a_paired_seed_is_missing_or_partial():
     b = np.full((3, 10), 0.5)
     full = paired_bootstrap(EpisodeMatrix.from_values(a, seeds=seeds), EpisodeMatrix.from_values(b, seeds=seeds), n_boot=200)
     assert full.pairing == "seed_matched" and full.valid_episodes_per_seed == {"11": 10, "23": 10, "41": 10}
-    assert evaluate_h1(full, expected_seeds=seeds)["status"] == "supported"
+    assert evaluate_h1(full, expected_seeds=seeds, missing_records=())["status"] == "supported"
 
     b_missing = b.copy()
     b_missing[2] = np.nan  # the comparator has no record for seed 41
     r = paired_bootstrap(EpisodeMatrix.from_values(a, seeds=seeds), EpisodeMatrix.from_values(b_missing, seeds=seeds), n_boot=200)
-    v = evaluate_h1(r, expected_seeds=seeds)
+    v = evaluate_h1(r, expected_seeds=seeds, missing_records=())
     assert v["status"] == "incomplete" and v["missing_seeds"] == [41]
 
     a_partial = a.copy()
     a_partial[1, 1:] = np.nan  # seed 23 has 1 of 10 episodes
     r = paired_bootstrap(EpisodeMatrix.from_values(a_partial, seeds=seeds), EpisodeMatrix.from_values(b, seeds=seeds), n_boot=200)
     assert r.valid_episodes_per_seed["23"] == 1 and r.coverage == 1.0
-    assert evaluate_h1(r, expected_seeds=seeds)["missing_seeds"] == [23]
-    assert evaluate_h3(r, expected_seeds=seeds)["status"] == "incomplete"
+    assert evaluate_h1(r, expected_seeds=seeds, missing_records=())["missing_seeds"] == [23]
+    assert evaluate_h3(r, expected_seeds=seeds, missing_records=())["status"] == "incomplete"
 
     # An episode without a relevant query is invalid for every seed: not a missing seed.
     a_gap, b_gap = a.copy(), b.copy()
     a_gap[:, 0] = b_gap[:, 0] = np.nan
     r = paired_bootstrap(EpisodeMatrix.from_values(a_gap, seeds=seeds), EpisodeMatrix.from_values(b_gap, seeds=seeds), n_boot=200)
-    assert evaluate_h1(r, expected_seeds=seeds)["missing_seeds"] == []
+    assert evaluate_h1(r, expected_seeds=seeds, missing_records=())["missing_seeds"] == []
+
+
+def _diff_result(diffs, seeds=(11, 23)):
+    """A paired result whose per-episode differences are ``diffs`` for every seed."""
+    values = np.tile(np.asarray(diffs, dtype=float), (len(seeds), 1))
+    return paired_bootstrap(EpisodeMatrix.from_values(values, seeds=seeds),
+                            EpisodeMatrix.from_values(np.zeros((1, values.shape[1]))), n_boot=300)
+
+
+def test_amended_h3_minimum_effect_and_equivalence_margin():
+    seeds = (11, 23)
+    tiny, large, mixed = _diff_result([0.005] * 10), _diff_result([0.02] * 10), _diff_result([0.1, -0.1] * 5)
+    h3 = lambda r, **kw: evaluate_h3(r, expected_seeds=seeds, missing_records=(), **kw)  # noqa: E731
+    assert h3(tiny)["status"] == "supported"  # protocol 1.0.0: no minimum effect
+    assert "min_effect_pp" not in h3(tiny)
+    assert h3(tiny, min_effect_pp=1.0)["status"] == "practically_inconclusive"
+    assert h3(large, min_effect_pp=1.0)["status"] == "supported" and h3(large, min_effect_pp=1.0)["min_effect_pp"] == 1.0
+    assert h3(mixed, min_effect_pp=1.0)["status"] == "not_supported"  # the CI includes 0
+
+    h1 = lambda r, **kw: evaluate_h1(r, expected_seeds=seeds, missing_records=(), **kw)  # noqa: E731
+    small = _diff_result([0.01] * 10)  # CI above 0, estimate 1 pp < 2 pp
+    assert h1(small)["status"] == "not_supported"  # protocol 1.0.0 is unchanged
+    assert h1(small, practically_inconclusive=True)["status"] == "practically_inconclusive"
+    assert h1(large, practically_inconclusive=True)["status"] == "supported"
+    assert h1(mixed, practically_inconclusive=True)["status"] == "not_supported"  # the CI includes 0
+    assert h1(_diff_result([-0.01] * 10), practically_inconclusive=True)["status"] == "not_supported"
+    assert "practically_inconclusive" in DECISION_STATUSES
+
+    eq = lambda r: evaluate_equivalence(r, expected_seeds=seeds, missing_records=(), margin_pp=2.0)  # noqa: E731
+    assert eq(_diff_result([0.01] * 10))["status"] == "practically_equivalent"
+    assert eq(_diff_result([-0.015] * 10))["status"] == "practically_equivalent"
+    assert eq(_diff_result([0.03] * 10))["status"] == "not_shown_equivalent"
+    assert eq(_diff_result([0.3, -0.3] * 5))["status"] == "not_shown_equivalent"  # centred on 0 but too wide
+    assert eq(tiny)["margin_pp"] == 2.0
+
+
+def test_amended_h4_requires_every_horizon_and_is_conditional_on_h1():
+    seeds = (11, 23)
+    good, zero, neg = _diff_result([0.05] * 10), _diff_result([0.1, -0.1] * 5), _diff_result([-0.01] * 10)
+    windows = {"Q2": good, "Q3": good, "Q4": good}
+
+    def h4(fq=good, later=windows, others=None, h1="supported", missing=()):
+        return evaluate_h4(fq, later, expected_seeds=seeds, missing_records=missing,
+                           other_final_quarters={"4096": good} if others is None else others, h1_status=h1)
+
+    assert h4()["status"] == "supported" and h4()["criteria_met"] and h4()["conditional_on_h1"]
+    assert h4(others={"4096": zero})["status"] == "not_supported"  # the 4,096 CI includes 0
+    assert h4(others={"4096": zero})["holds_at_other_horizons"] == {"4096": False}
+    assert h4(fq=zero)["status"] == "not_supported"
+    assert h4(later={**windows, "Q3": neg})["status"] == "not_supported"
+
+    blocked = h4(h1="not_supported")
+    assert blocked["status"] == "not_evaluated_h1_not_supported"
+    assert blocked["criteria_met"] is True and blocked["h1_status"] == "not_supported"  # numbers are still reported
+    assert h4(h1="incomplete")["status"] == "incomplete"
+
+    # Protocol 1.0.0: no other horizon and no condition; the verdict has no 1.1.0 keys.
+    plain = evaluate_h4(good, windows, expected_seeds=seeds, missing_records=())
+    assert plain["status"] == "supported" and "criteria_met" not in plain and "h1_status" not in plain
+
+
+def test_absent_record_for_every_seed_makes_each_decision_incomplete():
+    """An episode absent for every seed leaves the per-seed counts equal, so only the
+    manifest-based ``missing_records`` listing can detect it."""
+    seeds = (11, 23)
+    good = _diff_result([0.05] * 10)
+    absent = [{"method_id": "sediment_twopath", "seed": s, "stratum": "final_quarter_stable", "episode_id": "e3"} for s in seeds]
+    verdicts = [
+        evaluate_h1(good, expected_seeds=seeds, missing_records=absent),
+        evaluate_h2(good, good, expected_seeds=seeds, missing_records=absent, retention_threshold_pp=2.0, delay_margin=1.0),
+        evaluate_h3(good, expected_seeds=seeds, missing_records=absent, min_effect_pp=1.0),
+        evaluate_h4(good, {"Q2": good}, expected_seeds=seeds, missing_records=absent, h1_status="supported"),
+        evaluate_equivalence(good, expected_seeds=seeds, missing_records=absent, margin_pp=2.0),
+    ]
+    for v in verdicts:
+        assert v["status"] == "incomplete", v["hypothesis"]
+        assert v["missing_seeds"] == [] and v["missing_records"] == absent
+    assert "missing_records" not in evaluate_h1(good, expected_seeds=seeds, missing_records=())
+    assert {v["status"] for v in verdicts} <= set(DECISION_STATUSES)
 
 
 # ---------------------------------------------------------------------------
@@ -621,3 +711,55 @@ def test_idle_gap_suite_verified_and_scored(id_env, eval_ctx, model_factory):
     bad_manifest = {"episodes": [{"episode_index": e.spec.episode_index, "streams": {"G128": {"public_stream_hash": "0"}}} for e in episodes]}
     with pytest.raises(AssertionError):
         build_idle_gap_episodes(id_env, master_seed=2, split="diagnostic_dev", num_cases=1, gaps=(0, 32, 128), manifest_section=bad_manifest)
+
+
+def test_diagnostic_suites_refuse_streams_of_another_split_or_environment(id_env, eval_ctx, model_factory, tmp_path):
+    """Every suite checks each stream's split and environment against the context
+    before inference."""
+    model = model_factory("table_threshold", id_env)
+    kw = dict(method_id="table_threshold", config_id="table_threshold__h=2", seed=None)
+    targeted = generate_targeted_suite(id_env, master_seed=1, split="diagnostic_pilot", num_cases=1, burst_lengths=(1,), distractor_counts=(0,))
+    paired = generate_paired_prefix_suite(id_env, master_seed=1, split="diagnostic_pilot", num_cases=1)
+    idle = build_idle_gap_episodes(id_env, master_seed=2, split="diagnostic_pilot", num_cases=1, gaps=(0, 32))
+    other_env = EvalContext("run", tmp_path, "diagnostic_pilot", "id_orthogonal")
+    for ctx in (eval_ctx, other_env):  # wrong split; right split but wrong environment
+        with pytest.raises(ValueError, match="targeted"):
+            evaluate_targeted_suite(model, targeted, ctx=ctx, **kw)
+        with pytest.raises(ValueError, match="paired_prefix"):
+            evaluate_paired_prefix_suite(model, paired, ctx=ctx, **kw)
+        with pytest.raises(ValueError, match="idle_gap"):
+            evaluate_idle_gap_suite(model, idle, ctx=ctx, **kw)
+    matching = EvalContext("run", tmp_path, "diagnostic_pilot", "id")
+    assert evaluate_targeted_suite(model, targeted, ctx=matching, **kw).stratum_records
+
+
+def test_two_path_natural_evaluation_writes_mix_records(id_env, eval_ctx, model_factory):
+    episodes = [generate_episode(id_env, 512, master_seed=4, split="diagnostic_dev", episode_index=i) for i in range(2)]
+    res = evaluate_natural_episodes(model_factory("sediment_twopath", id_env), episodes, ctx=eval_ctx, method_id="sediment_twopath",
+                                    config_id="sediment_twopath", seed=11, horizons=(512,))
+    mix = by(res.gate_records, stratum="observe/all", metric_name="mix_mean", episode_id=episodes[0].episode_id)
+    assert mix["denominator"] == int((episodes[0].kind == OBS).sum()) and 0 < mix["value"] < 1
+    assert by(res.gate_records, stratum="observe/all", metric_name="gate_mean", episode_id=episodes[0].episode_id)
+    dual = evaluate_natural_episodes(model_factory("sediment", id_env), episodes, ctx=eval_ctx, method_id="sediment",
+                                     config_id="sediment", seed=11, horizons=(512,))
+    assert not any(r["metric_name"] == "mix_mean" for r in dual.gate_records)
+
+
+def test_h1_rule_rows_are_descriptive_and_per_seed_differences_pair_like_the_bootstrap():
+    seeds = (11, 23)
+    for diffs in ([0.005] * 10, [0.1, -0.1] * 5, [-0.03] * 10):
+        r = _diff_result(diffs)
+        v = describe_difference(r, expected_seeds=seeds, missing_records=(), hypothesis="H1-rule/dual_twopath_rule")
+        assert v["status"] == "descriptive" and "threshold_pp" not in v
+        assert v["estimate_pp"] == pytest.approx(100 * np.mean(diffs)) and v["ci_pp"] == list(r.ci_pp)
+    assert describe_difference(_diff_result([0.01] * 10), expected_seeds=(11, 23, 37), missing_records=(),
+                               hypothesis="H1-rule/table_refute")["status"] == "incomplete"
+    assert "descriptive" in DECISION_STATUSES
+
+    a = EpisodeMatrix.from_values(np.array([[0.6, 0.8, np.nan], [0.5, 0.5, 0.5]]), seeds=seeds)
+    b = EpisodeMatrix.from_values(np.array([[0.5, 0.5, 0.5]]))
+    assert per_seed_differences(a, b) == pytest.approx({"11": 0.2, "23": 0.0})
+    paired = EpisodeMatrix.from_values(np.array([[0.6, 0.6, 0.6], [0.4, 0.4, 0.4]]), seeds=seeds)
+    assert per_seed_differences(a, paired) == pytest.approx({"11": 0.1, "23": 0.1})
+    with pytest.raises(ValueError, match="pair"):
+        per_seed_differences(a, EpisodeMatrix.from_values(np.zeros((2, 3)), seeds=(11, 41)))

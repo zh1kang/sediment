@@ -3,10 +3,12 @@
 Measurements (research.md 8.4, 11):
 
 * ``generator``: CPU stream generation;
-* ``forward/dual_bank`` (``sediment``) and ``forward/bayes`` (``bayes_known_smoothed``):
-  frozen forward passes under ``torch.no_grad()`` at two batch sizes, after a
-  warm-up chunk, with ``torch.cuda.synchronize()`` around every timed region on GPU;
-* ``bptt``: truncated-BPTT optimizer steps of ``sediment`` at the training batch size;
+* ``forward/dual_bank`` (``sediment``), ``forward/two_path`` (``sediment_twopath``) and
+  ``forward/bayes`` (``bayes_known_smoothed``): frozen forward passes under
+  ``torch.no_grad()`` at two batch sizes, after a warm-up chunk, with
+  ``torch.cuda.synchronize()`` around every timed region on GPU;
+* ``bptt``: truncated-BPTT optimizer steps of ``sediment`` and ``bptt_two_path`` of
+  ``sediment_twopath`` at the training batch size;
 * ``scoring``: metric-record construction of a detailed natural evaluation.
 
 Throughput is reported as observed, query, and total events per second (summed over
@@ -14,12 +16,15 @@ the batch). Memory is ``torch.cuda.max_memory_allocated`` on GPU and the process
 peak RSS (``resource.getrusage``) on CPU.
 
 The projection counts the sequential steps of every stage of the full configuration
-(tuning, every learned seed, every evaluation unit across ID, orthogonal, OOD and
-diagnostic suites, and stream generation) and prices them with the measured per-step
-cost ``t(B) = a + b B`` interpolated between the two measured batch sizes. Neural
-single-bank models and the exact table are priced at the dual-bank cost, an upper
-bound for those cheaper recurrences. It is a projection from measured counters, not
-a measured runtime.
+(tuning on ``validation`` and ``validation_long``, every learned seed, the learned
+selection candidates, every evaluation unit across ID, orthogonal, OOD and diagnostic
+suites, and stream generation) and prices them with the measured per-step cost
+``t(B) = a + b B`` interpolated between the two measured batch sizes. Two-path methods
+use the two-path measurements; neural single-bank models and the exact tables are
+priced at the dual-bank cost, an upper bound for those cheaper recurrences. Grid
+configurations chosen by the selections get the full evaluation plan; the projection
+assumes the most expensive case, in which every selected configuration is a distinct
+grid configuration. It is a projection from measured counters, not a measured runtime.
 """
 
 from __future__ import annotations
@@ -52,19 +57,19 @@ from sediment.evaluate import EvalContext, evaluate_natural_episodes
 from sediment.io import write_json_atomic
 from sediment.metrics import CORE_QUERY_METRICS
 from sediment.models import (
-    GRIDS,
-    LEARNED_METHODS,
+    LONG_REPORTED_FAMILIES,
     MODEL_ROSTER,
+    TWO_PATH_METHODS,
     build_model_for_env,
     config_id,
     select_view,
 )
 from sediment.pipeline import (
     SUITE_BATCH,
-    TUNED_FAMILIES,
     build_eval_plan,
     device_info,
     peak_memory,
+    roster_for,
     section_horizons,
     utc_now,
 )
@@ -131,16 +136,16 @@ def measure_forward(config: ExperimentConfig, method_id: str, device: torch.devi
     return out
 
 
-def measure_bptt(config: ExperimentConfig, device: torch.device, *, segments: int = 3) -> dict[str, Any]:
-    """Truncated-BPTT optimizer steps of ``sediment`` (forward, backward, AdamW)."""
+def measure_bptt(config: ExperimentConfig, device: torch.device, *, method_id: str = "sediment", segments: int = 3) -> dict[str, Any]:
+    """Truncated-BPTT optimizer steps of a learned method (forward, backward, AdamW)."""
     tr = config.training
     env = config.main_environment
     length = max(tr.train_lengths)
     seg = tr.seg_len
     col = collate_episodes(_episodes(env, tr.batch_size, length, config.master_seed))
-    model = build_model_for_env("sediment", env, seed=0).to(device).train()
+    model = build_model_for_env(method_id, env, seed=0).to(device).train()
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=tr.lr, betas=tr.betas, eps=tr.eps, weight_decay=tr.weight_decay)
-    view = select_view(col, "sediment").to(device)
+    view = select_view(col, method_id).to(device)
     kind, target = col.kind.to(device), col.private.target.to(device)
     bounds = [(a, min(a + seg, length)) for a in range(0, length, seg)]
     order: list[tuple[int, int]] = []
@@ -172,7 +177,7 @@ def measure_bptt(config: ExperimentConfig, device: torch.device, *, segments: in
             events.append(col.kind[:, a:b].numpy())
     seconds = float(sum(times))
     steps = sum(e.shape[1] for e in events)
-    return {"method_id": "sediment", "device": str(device), "batch": tr.batch_size, "seg_len": seg, "steps": steps,
+    return {"method_id": method_id, "device": str(device), "batch": tr.batch_size, "seg_len": seg, "steps": steps,
             "seconds_per_step": seconds / steps, **_throughput(seconds, np.concatenate(events, axis=1)), **peak_memory(device)}
 
 
@@ -237,32 +242,55 @@ def _suite_lengths(config: ExperimentConfig) -> dict[str, list[tuple[int, int]]]
     return {"paired_prefix": paired, "targeted": targeted, "idle_gap": idle, "idle_gap_standalone_events": standalone}
 
 
+def _most_expensive_selection(config: ExperimentConfig) -> list[str]:
+    """Distinct grid configurations for every selected slot (the ``original`` and
+    ``long`` principal and per-family winners): the largest evaluation plan."""
+    grids = roster_for(config).grids
+    slots = ["dual_fixed", "dual_fixed", "table_threshold", *LONG_REPORTED_FAMILIES]
+    used: dict[str, int] = {}
+    out = []
+    for family in slots:
+        i = used.get(family, 0)
+        used[family] = i + 1
+        out.append(config_id(family, grids[family][i]))
+    return out
+
+
 def project_cost(config: ExperimentConfig, measurements: dict[str, Any], device: torch.device) -> dict[str, Any]:
     """Projected wall and device hours of the full configuration from measured costs."""
     ev, tr = config.evaluation, config.training
+    roster = roster_for(config)
     dual = _step_cost(measurements["forward"]["dual_bank"])
+    two_path = _step_cost(measurements["forward"]["two_path"])
     bayes = _step_cost(measurements["forward"]["bayes"])
-    bptt_step = measurements["bptt"]["seconds_per_step"]
     gen_per_event = 1.0 / measurements["generator"]["total_events_per_s"]
     score_per_event = measurements["scoring"]["seconds_per_event"]
 
     def forward_cost(method_id: str, B: int, steps: int) -> float:
         if method_id in ("oracle", "chance"):
             return 0.0
-        return steps * (bayes(B) if method_id.startswith("bayes_known") else dual(B))
+        if method_id.startswith("bayes_known"):
+            return steps * bayes(B)
+        return steps * (two_path(B) if method_id in TWO_PATH_METHODS else dual(B))
+
+    def bptt_step(method_id: str) -> float:
+        return measurements["bptt_two_path" if method_id in TWO_PATH_METHODS else "bptt"]["seconds_per_step"]
 
     stages: dict[str, float] = {"tune": 0.0, "train": 0.0, "evaluate": 0.0, "generate": 0.0, "score": 0.0}
     n_val, L_val = ev.validation_episodes, ev.validation_length
-    for family in TUNED_FAMILIES:
-        stages["tune"] += len(GRIDS[family]) * forward_cost(family, n_val, L_val)
-    n_learned = len(LEARNED_METHODS) * len(tr.seeds)
-    stages["train"] += n_learned * tr.max_optimizer_steps * tr.seg_len * bptt_step
-    stages["train"] += n_learned * len(tr.val_eval_steps) * forward_cost("sediment", n_val, L_val)
-    stages["train"] += 2 * len(tr.seeds) * forward_cost("sediment", n_val, L_val)  # selection candidates, mean gate
+    n_long, L_long = ev.validation_long_episodes, ev.validation_long_length or 0
+    for family in roster.tuned_families:
+        n_configs = len(roster.grids[family])
+        stages["tune"] += n_configs * (forward_cost(family, n_val, L_val) + forward_cost(family, n_long, L_long))
+    for method in roster.learned:
+        stages["train"] += len(tr.seeds) * tr.max_optimizer_steps * tr.seg_len * bptt_step(method)
+        stages["train"] += len(tr.seeds) * len(tr.val_eval_steps) * forward_cost(method, n_val, L_val)
+    # Selection candidates (dual_trainable_constant best.pt on both validation sets) and
+    # the sediment validation mean gate.
+    stages["train"] += len(tr.seeds) * (2 * forward_cost("sediment", n_val, L_val) + forward_cost("sediment", n_long, L_long))
 
     suites = _suite_lengths(config)
-    # Unit counts do not depend on which grid configuration validation selects.
-    plan = build_eval_plan(config, [config_id("dual_fixed", GRIDS["dual_fixed"][0]), config_id("table_threshold", GRIDS["table_threshold"][0])])
+    plan = build_eval_plan(config, _most_expensive_selection(config))
     n_units = {"natural": 0, "paired_prefix": 0, "targeted": 0, "idle_gap": 0}
     eval_events = 0
     for u in plan:
@@ -285,7 +313,9 @@ def project_cost(config: ExperimentConfig, measurements: dict[str, Any], device:
         gen_events += ev.orthogonal_episodes * max(ev.orthogonal_horizons)
     gen_events += sum(n * L for key in ("paired_prefix", "targeted", "idle_gap") for n, L in suites[key])
     gen_events += suites["idle_gap_standalone_events"]
-    stages["generate"] = 2 * gen_events * gen_per_event  # manifest build + evaluation regeneration
+    gen_events *= 2  # manifest build + evaluation regeneration
+    gen_events += 3 * n_long * L_long  # validation_long: manifest build, tuning, learned candidates
+    stages["generate"] = gen_events * gen_per_event
 
     wall_s = sum(stages.values())
     wall_h = wall_s / 3600.0
@@ -301,9 +331,10 @@ def project_cost(config: ExperimentConfig, measurements: dict[str, Any], device:
         "cap_hours": config.budget.gpu_hours_cap if gpu else config.budget.cpu_core_hours_cap,
         "evaluation_units": n_units,
         "evaluated_events": eval_events,
-        "generated_events": 2 * gen_events,
+        "generated_events": gen_events,
         "sequential": True,
-        "note": "projection from measured per-step costs; single-bank and table models priced at the dual-bank cost",
+        "note": "projection from measured per-step costs; single-bank and table models priced at the dual-bank cost; "
+                "two-path methods priced at the measured two-path cost; every selected configuration assumed distinct",
     }
     projection["compared_hours"] = projection["gpu_device_hours"] if gpu else projection["cpu_core_hours"]
     return projection
@@ -320,9 +351,11 @@ def run_profile(config: ExperimentConfig, device: str = "auto", out_path: str | 
             "generator": measure_generator(config),
             "forward": {
                 "dual_bank": [measure_forward(config, "sediment", dev, b) for b in BATCH_POINTS],
+                "two_path": [measure_forward(config, "sediment_twopath", dev, b) for b in BATCH_POINTS],
                 "bayes": [measure_forward(config, "bayes_known_smoothed", dev, b) for b in BATCH_POINTS],
             },
             "bptt": measure_bptt(config, dev),
+            "bptt_two_path": measure_bptt(config, dev, method_id="sediment_twopath"),
             "scoring": measure_scoring(config, dev),
         }
     projection = project_cost(config, measurements, dev)
@@ -354,12 +387,15 @@ def summarize_profile(result: dict[str, Any]) -> str:
         f"config {result['config_name']} on {result['device']} (torch threads {p['torch_threads']})",
         f"generator: {m['generator']['total_events_per_s']:.0f} events/s",
     ]
-    for name in ("dual_bank", "bayes"):
+    for name in ("dual_bank", "two_path", "bayes"):
         for row in m["forward"][name]:
             lines.append(f"forward {row['method_id']} B={row['batch']}: {row['total_events_per_s']:.0f} events/s "
                          f"({row['observed_events_per_s']:.0f} observed, {row['query_events_per_s']:.0f} query)")
-    b = m["bptt"]
-    lines.append(f"bptt sediment B={b['batch']}: {b['total_events_per_s']:.0f} events/s")
+    for key in ("bptt", "bptt_two_path"):
+        b = m[key]
+        lines.append(f"bptt {b['method_id']} B={b['batch']}: {b['total_events_per_s']:.0f} events/s")
+    stages = ", ".join(f"{k} {v / 3600.0:.3f} h" for k, v in p["stage_seconds"].items())
+    lines.append(f"projected stages (wall): {stages}")
     lines.append(f"projected wall {p['wall_hours']:.3f} h; {p['cap_kind']} {p['compared_hours']:.3f} vs cap {p['cap_hours']}")
     lines.append(f"within budget: {result['within_budget']}")
     return "\n".join(lines)
