@@ -6,6 +6,9 @@
   observations.
 * ``delta_wide``: one ``[V, 2*d_k]`` bank addressed by the unit-norm wide key
   ``cat([k, k2]) / sqrt(2)``; element count matches ``F`` + ``S``.
+* ``generic_twobank`` (protocol 2.0.0, development): ``F``, ``S`` and ``E`` of the dual
+  bank, every write strength and decay a learned function of the raw reads (no gate
+  features, no deferred path).
 * ``table_threshold``: exact opaque-key table with consecutive-run evidence.
 * ``table_refute``: the same table with the three-rule policy of amendment 1.1.0
   (section 2.3) on exact keys and integer run counts.
@@ -43,6 +46,9 @@ from sediment.models.state import MemoryState
 
 GATED_DELTA_INITIAL_ALPHA = 0.99
 GATED_DELTA_INITIAL_BETA = 0.75
+GENERIC_HIDDEN = 64
+# Initial (beta_F, alpha_F, beta_S, alpha_S, beta_E, e_value) of ``generic_twobank``.
+GENERIC_INITIAL_OUTPUTS: tuple[float, ...] = (0.95, 0.999, 0.25, 0.999, 0.5, 0.5)
 TABLE_THRESHOLD_GRID: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 12, 16)
 TABLE_REFUTE_GRID: tuple[int, ...] = (7, 8, 9, 10, 12)
 ORACLE_LOGIT = 64.0
@@ -120,6 +126,62 @@ class GatedDeltaSingleMemory(OnlineMemory):
         if diagnostics != "none":
             diag = {"observe": observe, "alpha": alpha.detach()[:, 0], "beta": beta.detach()[:, 0]}
         return logits, state.replace(M=M_next), diag
+
+
+class GenericTwoBankMemory(OnlineMemory):
+    """``generic_twobank``: a gated delta-rule controller over the matched state.
+
+    State as ``DualBankMemory`` (``F``, ``S``: ``[V, d_k]``; ``E``: ``[1, d_k]``). On an
+    observation, ``x = [v, F k, S k, E k]`` (``3 V + 1`` raw values, all in autograd)
+    feeds ``sigmoid(Linear(3V+1, 64) -> SiLU -> Linear(64, 6))``, which gives
+    ``(beta_F, alpha_F, beta_S, alpha_S, beta_E, e)``. Then
+    ``F <- delta(F, k, v, beta_F, alpha_F)``, ``S <- delta(S, k, v, beta_S, alpha_S)``,
+    ``E <- delta(E, k, e, beta_E)``. Current queries read ``tau F k``, stable queries
+    ``tau S k``. Both banks only ever write the observed value: there is no deferred
+    path and no hand-made gate feature. The key enters only through the reads.
+    Final-layer weights ``N(0, 0.01)``, biases the logits of ``GENERIC_INITIAL_OUTPUTS``.
+    """
+
+    summary_keys = ("beta_s", "alpha_s")
+
+    def __init__(self, *, V: int, d_k: int, tau: float = TAU, state_dtype: torch.dtype = torch.float32) -> None:
+        super().__init__()
+        self.method_id = "generic_twobank"
+        self.num_values = int(V)
+        self.d_k = int(d_k)
+        self.tau = float(tau)
+        self.state_dtype = state_dtype
+        n_in = 3 * self.num_values + 1
+        self.net = nn.Sequential(nn.Linear(n_in, GENERIC_HIDDEN), nn.SiLU(), nn.Linear(GENERIC_HIDDEN, len(GENERIC_INITIAL_OUTPUTS)))
+        with torch.no_grad():
+            nn.init.normal_(self.net[2].weight, mean=0.0, std=FINAL_WEIGHT_STD)
+            self.net[2].bias.copy_(torch.tensor([logit(p) for p in GENERIC_INITIAL_OUTPUTS]))
+
+    def initial_state(self, batch_size: int, device: torch.device | str | None = None) -> MemoryState:
+        def zeros(*shape: int) -> Tensor:
+            return torch.zeros(batch_size, *shape, device=device, dtype=self.state_dtype)
+
+        return MemoryState(F=zeros(self.num_values, self.d_k), S=zeros(self.num_values, self.d_k), E=zeros(1, self.d_k))
+
+    def step(self, event: EventStep, state: MemoryState, *, diagnostics: str = "none") -> tuple[Tensor, MemoryState, dict[str, Tensor]]:
+        self.check_event(event)
+        F, S, E = state.F, state.S, state.E
+        observe, v = safe_one_hot(event.kind, event.value, self.num_values, S.dtype)
+        k = event.key_vector.to(S.dtype)
+        f, s, e = read(F, k), read(S, k), read(E, k)
+        h = self.net(torch.cat([v, f, s, e], dim=-1))
+        # One sigmoid per output column: a vectorized sigmoid over [B, 6] can round equal
+        # rows differently (SIMD body and tail), which would break row independence.
+        beta_f, alpha_f, beta_s, alpha_s, beta_e, e_value = (torch.sigmoid(h[:, j : j + 1]) for j in range(h.shape[1]))
+        mask = observe[:, None, None]
+        F_next = torch.where(mask, delta_write(F, k, v, beta_f, alpha_f), F)
+        S_next = torch.where(mask, delta_write(S, k, v, beta_s, alpha_s), S)
+        E_next = torch.where(mask, delta_write(E, k, e_value, beta_e), E)
+        logits = query_logits(event.kind, self.tau * f, self.tau * s)
+        diag: dict[str, Tensor] = {}
+        if diagnostics != "none":
+            diag = {"observe": observe, "beta_s": beta_s.detach()[:, 0], "alpha_s": alpha_s.detach()[:, 0]}
+        return logits, state.replace(F=F_next, S=S_next, E=E_next), diag
 
 
 class TableThresholdBaseline(OnlineMemory):

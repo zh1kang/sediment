@@ -404,9 +404,11 @@ def generate_episode(
     )
 
 
-def train_batch_length(master_seed: int, train_seed: int, env_name: str, batch_idx: int, lengths: tuple[int, ...]) -> int:
+def train_batch_length(
+    master_seed: int, train_seed: int, env_name: str, batch_idx: int, lengths: tuple[int, ...], *, development: bool = False
+) -> int:
     """Episode length of training batch ``batch_idx``, uniform over ``lengths``."""
-    rng = numpy_generator(master_seed, train_split_name(train_seed), env_name, str(batch_idx), "batch_length")
+    rng = numpy_generator(master_seed, train_split_name(train_seed, development=development), env_name, str(batch_idx), "batch_length")
     return int(lengths[int(rng.integers(0, len(lengths)))])
 
 
@@ -418,10 +420,12 @@ def generate_train_batch(
     batch_idx: int,
     batch_size: int,
     lengths: tuple[int, ...],
+    development: bool = False,
 ) -> list[EpisodeData]:
-    """Training batch ``batch_idx``: identical for every model sharing ``train_seed``."""
-    length = train_batch_length(master_seed, train_seed, env.name, batch_idx, lengths)
-    split = train_split_name(train_seed)
+    """Training batch ``batch_idx``: identical for every model sharing ``train_seed``.
+    ``development=True`` draws from the development training namespace."""
+    length = train_batch_length(master_seed, train_seed, env.name, batch_idx, lengths, development=development)
+    split = train_split_name(train_seed, development=development)
     return [
         generate_episode(env, length, master_seed=master_seed, split=split, episode_index=train_episode_index(batch_idx, s))
         for s in range(batch_size)

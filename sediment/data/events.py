@@ -178,13 +178,15 @@ class EpisodeData:
 class PublicEventBatch:
     """Batched public inputs. ``key_vector_wide`` is only for ``delta_wide``;
     ``opaque_key_id`` is only for symbolic comparators. Both are ``None`` in the
-    neural view."""
+    neural view. ``privileged_transition`` is a private generator label that only the
+    privileged view of diagnostic oracles carries; it is ``None`` in every public view."""
 
     kind: torch.Tensor  # [B, T] int64
     key_vector: torch.Tensor  # [B, T, d_k] float32
     value: torch.Tensor  # [B, T] int64, -1 for non-OBSERVE
     key_vector_wide: torch.Tensor | None = None  # [B, T, 2*d_k] float32
     opaque_key_id: torch.Tensor | None = None  # [B, T] int64, -1 for PAD
+    privileged_transition: torch.Tensor | None = None  # [B, T] int64 TransitionKind, -1 for PAD
 
     @property
     def batch_size(self) -> int:
@@ -245,8 +247,8 @@ class CollatedEpisodes:
     """A padded batch of episodes with strictly separated input views.
 
     Pass ``public_neural`` to neural models, ``public_wide`` to ``delta_wide``,
-    ``public_symbolic`` to symbolic comparators, and ``private`` only to losses and
-    evaluators. Key vectors are gathered lazily, so ``window`` is cheap for long streams.
+    ``public_symbolic`` to symbolic comparators, ``privileged_view`` only to privileged
+    diagnostic oracles, and ``private`` only to losses and evaluators. Key vectors are gathered lazily, so ``window`` is cheap for long streams.
     """
 
     episode_ids: tuple[str, ...]
@@ -293,6 +295,18 @@ class CollatedEpisodes:
             key_vector=self.public_neural.key_vector,
             value=self.value,
             opaque_key_id=self.opaque_key_id,
+        )
+
+    @cached_property
+    def privileged_view(self) -> PublicEventBatch:
+        """Symbolic view plus the private ``transition`` label. Only privileged
+        diagnostic oracles receive it; it is never a public input."""
+        return PublicEventBatch(
+            kind=self.kind,
+            key_vector=self.public_neural.key_vector,
+            value=self.value,
+            opaque_key_id=self.opaque_key_id,
+            privileged_transition=self.private.transition,
         )
 
     def window(self, start: int, end: int) -> "CollatedEpisodes":

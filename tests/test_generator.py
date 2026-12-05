@@ -111,6 +111,11 @@ def test_environment_table_matches_plan(environments):
         "capacity_pressure": (128, 16, 64, 0.04, 0.12, 1, 8, 0.5, "uniform", "random_unit", (4096, 16384)),
         "skewed_visitation": (32, 16, 64, 0.04, 0.12, 1, 8, 0.5, "zipf_1.2", "random_unit", (4096, 16384)),
     }
+    # Development load-sweep environments of protocol 2.0.0: ID law, keys per dimension
+    # K / d_k in {0.25, 0.5, 1, 2} at d_k in {64, 128}. No registered configuration uses them.
+    for d in (64, 128):
+        for K in (d // 4, d // 2, d, 2 * d):
+            expected[f"dev_load_k{K}_d{d}"] = (K, 16, d, 0.04, 0.12, 1, 8, 0.5, "uniform", "random_unit", (16384,))
     assert set(environments) == set(expected)
     for name, row in expected.items():
         e = environments[name]

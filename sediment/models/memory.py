@@ -35,7 +35,7 @@ from sediment.models.state import MemoryState
 TAU = 8.0
 DIAGNOSTIC_MODES = ("none", "summary", "full")
 GATE_LOW, GATE_HIGH = 0.01, 0.99
-INPUT_VIEWS = ("neural", "wide", "symbolic")
+INPUT_VIEWS = ("neural", "wide", "symbolic", "privileged")
 
 OBSERVE = int(EventKind.OBSERVE)
 QUERY_CURRENT = int(EventKind.QUERY_CURRENT)
@@ -51,6 +51,7 @@ class EventStep(NamedTuple):
     value: Tensor
     key_vector_wide: Tensor | None = None
     opaque_key_id: Tensor | None = None
+    privileged_transition: Tensor | None = None
 
     @classmethod
     def at(cls, batch: PublicEventBatch, t: int) -> "EventStep":
@@ -60,6 +61,7 @@ class EventStep(NamedTuple):
             value=batch.value[:, t],
             key_vector_wide=None if batch.key_vector_wide is None else batch.key_vector_wide[:, t],
             opaque_key_id=None if batch.opaque_key_id is None else batch.opaque_key_id[:, t],
+            privileged_transition=None if batch.privileged_transition is None else batch.privileged_transition[:, t],
         )
 
 
@@ -70,6 +72,7 @@ def iter_steps(batch: PublicEventBatch) -> Iterator[EventStep]:
         batch.value.unbind(1),
         None if batch.key_vector_wide is None else batch.key_vector_wide.unbind(1),
         None if batch.opaque_key_id is None else batch.opaque_key_id.unbind(1),
+        None if batch.privileged_transition is None else batch.privileged_transition.unbind(1),
     ]
     for t in range(batch.length):
         yield EventStep(*(None if c is None else c[t] for c in cols))
@@ -90,13 +93,20 @@ def query_logits(kind: Tensor, current: Tensor, stable: Tensor) -> Tensor:
     )
 
 
-def check_view(view: str, *, has_wide: bool, has_opaque: bool, method_id: str) -> None:
-    """Causality firewall: each model receives exactly its permitted public view."""
-    expected = {"neural": (False, False), "wide": (True, False), "symbolic": (False, True)}[view]
-    if (has_wide, has_opaque) != expected:
+def check_view(view: str, *, has_wide: bool, has_opaque: bool, method_id: str, has_privileged: bool = False) -> None:
+    """Causality firewall: each model receives exactly its permitted view. Only the
+    ``privileged`` view of diagnostic oracles carries a private label."""
+    expected = {
+        "neural": (False, False, False),
+        "wide": (True, False, False),
+        "symbolic": (False, True, False),
+        "privileged": (False, True, True),
+    }[view]
+    if (has_wide, has_opaque, has_privileged) != expected:
         raise ValueError(
-            f"{method_id} expects the {view!r} public view "
-            f"(key_vector_wide={'set' if expected[0] else 'None'}, opaque_key_id={'set' if expected[1] else 'None'})"
+            f"{method_id} expects the {view!r} view "
+            f"(key_vector_wide={'set' if expected[0] else 'None'}, opaque_key_id={'set' if expected[1] else 'None'}, "
+            f"privileged_transition={'set' if expected[2] else 'None'})"
         )
 
 
@@ -161,6 +171,7 @@ class OnlineMemory(nn.Module):
             self.input_view,
             has_wide=batch.key_vector_wide is not None,
             has_opaque=batch.opaque_key_id is not None,
+            has_privileged=batch.privileged_transition is not None,
             method_id=self.method_id,
         )
 
@@ -169,6 +180,7 @@ class OnlineMemory(nn.Module):
             self.input_view,
             has_wide=event.key_vector_wide is not None,
             has_opaque=event.opaque_key_id is not None,
+            has_privileged=event.privileged_transition is not None,
             method_id=self.method_id,
         )
 

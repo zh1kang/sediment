@@ -209,30 +209,43 @@ class TwoPathGate(nn.Module):
 
 
 class TwoPathMLP(TwoPathGate):
-    """``sigmoid(Linear(8, 32) -> SiLU -> Linear(32, n_out))`` (amendment 1.1.0, 2.1-2.2).
+    """``sigmoid(Linear(n, 32) -> SiLU -> Linear(32, n_out))`` (amendment 1.1.0, 2.1-2.2).
 
-    ``mix=True``: two outputs ``(g, a)``, 354 trainable parameters. ``mix=False``
-    (``sediment_twopath_nomix``): one output ``g`` and ``a = 0``, 321 parameters.
-    Layer 0 keeps PyTorch's default initialization (seed it via the caller's RNG);
-    layer 2 weights are ``N(0, 0.01)``, biases ``logit(0.25)`` for ``g`` and
-    ``logit(0.05)`` for ``a``. ``zero_features`` lists feature indices replaced by zero
-    before the MLP (``nofeat``: ``(7,)``; ``noevid``: ``(4,)``).
+    ``n = num_features`` (8 for the two-path features). ``mix=True``: two outputs
+    ``(g, a)``, 354 trainable parameters at ``n = 8``. ``mix=False``: one output ``g``
+    and the constant ``a = fixed_mix`` (``sediment_twopath_nomix``: ``fixed_mix = 0``),
+    321 parameters at ``n = 8``. Layer 0 keeps PyTorch's default initialization (seed it
+    via the caller's RNG); layer 2 weights are ``N(0, 0.01)``, biases ``logit(0.25)``
+    for ``g`` and ``logit(0.05)`` for ``a``. ``zero_features`` lists feature indices
+    replaced by zero before the MLP (``nofeat``: ``(7,)``; ``noevid``: ``(4,)``).
     """
 
-    def __init__(self, *, mix: bool = True, zero_features: Sequence[int] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        mix: bool = True,
+        zero_features: Sequence[int] = (),
+        num_features: int = NUM_TWO_PATH_FEATURES,
+        fixed_mix: float = 0.0,
+    ) -> None:
         super().__init__()
         zero = tuple(sorted(set(int(i) for i in zero_features)))
-        if any(not 0 <= i < NUM_TWO_PATH_FEATURES for i in zero):
-            raise ValueError(f"feature indices must be in 0..{NUM_TWO_PATH_FEATURES - 1}, got {zero}")
+        if any(not 0 <= i < num_features for i in zero):
+            raise ValueError(f"feature indices must be in 0..{num_features - 1}, got {zero}")
+        if mix and fixed_mix != 0.0:
+            raise ValueError("a learned mix takes no fixed_mix")
+        if not 0.0 <= fixed_mix <= 1.0:
+            raise ValueError(f"fixed_mix must be in [0, 1], got {fixed_mix}")
         self.mix = bool(mix)
+        self.fixed_mix = float(fixed_mix)
         self.zero_features = zero
         n_out = 2 if self.mix else 1
-        self.net = nn.Sequential(nn.Linear(NUM_TWO_PATH_FEATURES, GATE_HIDDEN), nn.SiLU(), nn.Linear(GATE_HIDDEN, n_out))
+        self.net = nn.Sequential(nn.Linear(num_features, GATE_HIDDEN), nn.SiLU(), nn.Linear(GATE_HIDDEN, n_out))
         with torch.no_grad():
             nn.init.normal_(self.net[2].weight, mean=0.0, std=FINAL_WEIGHT_STD)
             bias = [logit(INITIAL_WRITE), logit(INITIAL_MIX)][:n_out]
             self.net[2].bias.copy_(torch.tensor(bias))
-        mask = torch.ones(NUM_TWO_PATH_FEATURES)
+        mask = torch.ones(num_features)
         mask[list(zero)] = 0.0
         self.register_buffer("feature_mask", mask, persistent=False)
         self.reads_evidence = EVIDENCE_FEATURE_INDEX not in zero
@@ -240,7 +253,7 @@ class TwoPathMLP(TwoPathGate):
     def forward(self, z: Tensor, r_new: Tensor) -> tuple[Tensor, Tensor]:
         out = torch.sigmoid(self.net(z * self.feature_mask))
         g = out[:, 0:1]
-        a = out[:, 1:2] if self.mix else torch.zeros_like(g)
+        a = out[:, 1:2] if self.mix else torch.full_like(g, self.fixed_mix)
         return g, a
 
 

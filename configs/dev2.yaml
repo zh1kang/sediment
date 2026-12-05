@@ -1,0 +1,46 @@
+# Development configuration of protocol 2.0.0 (development splits only).
+# It registers the challenger rules and the privileged oracle gates on top of the 1.1.0
+# roster. It has no amendment and cannot be run or frozen; `tune` scores its grids on
+# validation and validation_long. Training settings equal configs/pilot.yaml.
+schema_version: "1.0.0"
+name: dev2
+protocol_version: "2.0.0"
+master_seed: 20261203
+environment: id
+training:
+  batch_size: 16
+  train_lengths: [256, 512]
+  max_optimizer_steps: 4096
+  seg_len: 128
+  seeds: [11, 23]
+  val_eval_steps: [256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096]
+  lr: 3.0e-3
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+evaluation:
+  validation_episodes: 32
+  validation_length: 512
+  validation_long_episodes: 8
+  validation_long_length: 16384
+  split: pilot_eval
+  episodes: 24
+  horizons: [512, 4096, 16384]
+  ood_split_prefix: pilot_ood
+  ood_environments: [long_bursts, high_drift, low_drift, sparse_visitation, capacity_pressure, skewed_visitation]
+  ood_episodes: 24
+  ood_horizons: [4096, 16384]
+  orthogonal_environment: id_orthogonal
+  orthogonal_episodes: 24
+  orthogonal_horizons: [512, 4096, 16384]
+  diagnostic_split: diagnostic_dev
+  diagnostic_environment: id
+  paired_prefix_cases: 128
+  targeted_cases: 128
+  idle_gap_cases: 64
+  idle_gap_lengths: [0, 32, 128, 512, 2048, 8192]
+  tradeoff_grid: true
+budget:
+  gpu_hours_cap: 3.0
+  cpu_core_hours_cap: 12.0

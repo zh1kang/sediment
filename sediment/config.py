@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from sediment import ORIGINAL_PROTOCOL_VERSION, SCHEMA_VERSION, SUPPORTED_PROTOCOL_VERSIONS
+from sediment import DEVELOPMENT_PROTOCOL_VERSION, ORIGINAL_PROTOCOL_VERSION, SCHEMA_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 
 KEY_MODES = ("random_unit", "orthogonal_qr", "clustered")
 # Idle-gap lengths G of research.md 8.3 (gap 0 is the paired no-gap control).
@@ -383,7 +383,8 @@ class ExperimentConfig:
     budget: BudgetConfig
     environments: tuple[EnvironmentConfig, ...]
     # Repository-relative path of the registered protocol amendment; required for every
-    # protocol after 1.0.0 and equal to ``amendments/<protocol_version>.md``.
+    # protocol after 1.0.0 except the development protocol, and equal to
+    # ``amendments/<protocol_version>.md``.
     amendment: str | None = None
 
     def __post_init__(self) -> None:
@@ -391,7 +392,14 @@ class ExperimentConfig:
         if self.protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
             raise ConfigError(f"protocol_version: expected one of {SUPPORTED_PROTOCOL_VERSIONS}, got {self.protocol_version!r}")
         amended = self.protocol_version != ORIGINAL_PROTOCOL_VERSION
-        if amended:
+        if self.protocol_version == DEVELOPMENT_PROTOCOL_VERSION:
+            if self.amendment is not None:
+                raise ConfigError(f"amendment: development protocol {self.protocol_version} registers no amendment")
+            if not self.evaluation.has_validation_long:
+                raise ConfigError(f"evaluation: protocol {self.protocol_version} requires validation_long_episodes and validation_long_length")
+            if self.evaluation.split != "pilot_eval":
+                raise ConfigError(f"evaluation.split: development protocol {self.protocol_version} evaluates on 'pilot_eval' only")
+        elif amended:
             expected = f"amendments/{self.protocol_version}.md"
             if self.amendment != expected:
                 raise ConfigError(f"amendment: protocol {self.protocol_version} requires {expected!r}, got {self.amendment!r}")
@@ -450,6 +458,12 @@ class ExperimentConfig:
     @property
     def main_environment(self) -> EnvironmentConfig:
         return self.env(self.environment)
+
+    @property
+    def development(self) -> bool:
+        """A development configuration (protocol 2.0.0 without an amendment): it trains on
+        the development training namespaces only."""
+        return self.protocol_version == DEVELOPMENT_PROTOCOL_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         out = {

@@ -122,7 +122,8 @@ FAILURES_FILE = "failures.jsonl"
 FAILURE_CLASSES = ("implementation", "numerical", "resource", "scientific")
 
 PROTECTED_SPLITS = frozenset({"confirm_test", "diagnostic_confirm"})
-PROTECTED_PREFIXES = ("confirm_ood_",)
+# ``v2_confirm_``: the test and targeted-suite namespaces of protocol 2.0.0.
+PROTECTED_PREFIXES = ("confirm_ood_", "v2_confirm_")
 SHUFFLE_METHOD = "sediment_shuffle_evidence"
 MEAN_WRITE_METHOD = "sediment_mean_write_matched"
 SELECTION_RULE = (
@@ -660,7 +661,9 @@ def validation_candidate(
     window: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Validation scores of one baseline configuration (or one learned seed) on
-    ``split``; ``window`` restricts scoring to queries in ``[start, end)``."""
+    ``split``; ``window`` restricts scoring to queries in ``[start, end)``. Privileged
+    diagnostics are never validation candidates."""
+    _refuse_privileged([method_id])
     scores = evaluate_validation(model, collated, device, window=window)
     return {
         "method_id": method_id,
@@ -673,7 +676,15 @@ def validation_candidate(
     }
 
 
+def _refuse_privileged(method_ids: Iterable[str]) -> None:
+    refused = sorted({m for m in method_ids if MODEL_ROSTER[m].privileged})
+    if refused:
+        raise SelectionGateError(f"privileged diagnostics cannot be selection candidates or comparators: {refused}")
+
+
 def _aggregate_candidates(candidates: Iterable[Mapping[str, Any]], expected_seeds: Sequence[int] | None) -> list[dict[str, Any]]:
+    candidates = list(candidates)
+    _refuse_privileged(c["method_id"] for c in candidates)
     grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
     for c in candidates:
         grouped[(c["method_id"], c["config_id"])].append(c)
@@ -717,6 +728,7 @@ def rank_candidates(rows: Iterable[Mapping[str, Any]], *, probabilistic: bool) -
     without probabilities (``probabilistic=False``: the exact tables) rank by accuracy,
     then ``config_id``."""
     rows = list(rows)
+    _refuse_privileged(c["method_id"] for c in rows if "method_id" in c)
     if probabilistic:
         if any(c["stable_nll_macro"] is None for c in rows):
             raise ValueError("candidates ranked by NLL need a validation NLL")
@@ -793,6 +805,7 @@ def select_baselines_from_validation(
     present (``missing_selection_candidates``): a selection over a partial grid or over
     some seeds only is not the frozen rule."""
     rows = list(candidates)
+    _refuse_privileged(c["method_id"] for c in rows)
     unknown = sorted({str(c.get("split")) for c in rows} - {spec["split"] for spec in SELECTION_POOLS.values()})
     if unknown:
         raise ValueError(f"candidates scored on unknown split(s) {unknown}")

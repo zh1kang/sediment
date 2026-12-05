@@ -13,8 +13,10 @@ from sediment.models import MODEL_ROSTER, build_model_for_env
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
 
 # Master seeds of the registered configurations. No test derives a seed of a protected
-# split (``confirm_test``, ``confirm_ood_*``, ``diagnostic_confirm``) from them: such
-# a seed would build a registered confirmatory stream (amendment 1.1.0, section 7.2).
+# split (``confirm_test``, ``confirm_ood_*``, ``diagnostic_confirm``, ``v2_confirm_*``)
+# from them: such a seed would build a registered confirmatory stream (amendment 1.1.0,
+# section 7.2). No test derives any protocol 2.0.0 (``v2_``) stream from them either
+# (amendment 2.0.0, section 4.2).
 REAL_MASTER_SEEDS = frozenset(
     yaml.safe_load(path.read_text())["master_seed"] for path in CONFIG_DIR.glob("*.yaml") if path.name != "environments.yaml"
 )
@@ -23,13 +25,43 @@ FIXTURE_MASTER_SEED = 7100003
 assert FIXTURE_MASTER_SEED not in REAL_MASTER_SEEDS
 
 
+def write_tiny_protocol2_config(root: Path, **overrides) -> Path:
+    """A valid 2.0.0 configuration with five small environments and the fixture seed."""
+    law = {"V": 8, "p_perm": 0.04, "p_temp": 0.12, "duration_min": 1, "duration_max": 8, "p_query": 0.5,
+           "visitation": "uniform", "key_mode": "random_unit", "eval_horizons": [256]}
+    envs = {"tiny": (8, 16), "tiny_k4_d16": (4, 16), "tiny_k16_d16": (16, 16), "tiny_k32_d16": (32, 16), "tiny_k8_d8": (8, 8)}
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "environments.yaml").write_text(yaml.safe_dump(
+        {"schema_version": "1.0.0", "environments": {n: {"K": K, "d_k": d, **law} for n, (K, d) in envs.items()}}))
+    cfg = {
+        "schema_version": "1.0.0", "name": "tiny2", "protocol_version": "2.0.0", "amendment": "amendments/2.0.0.md",
+        "master_seed": FIXTURE_MASTER_SEED, "horizon": 256, "natural_environment": "tiny",
+        "load_environments": ["tiny_k4_d16", "tiny_k16_d16", "tiny_k32_d16", "tiny_k8_d8"],
+        "orthogonal_environments": ["tiny", "tiny_k16_d16", "tiny_k8_d8"], "h1_primary": "tiny_k16_d16",
+        "h1_replication": "tiny_k8_d8",
+        "streams": {"checkpoint_validation": 2, "rule_validation": 2, "rule_validation_h1": 3, "test": 2, "test_h1": 3,
+                    "targeted_cases": 2},
+        "training": {"seeds": [1, 2], "batch_size": 2, "lr": 3.0e-3, "betas": [0.9, 0.999], "eps": 1.0e-8,
+                     "weight_decay": 1.0e-4, "grad_clip": 1.0, "checkpoint_checks": 2},
+        "recipes": {"burnin_steps": {"steps": 4, "seg_len": 32, "lengths": [32], "burn_in": 32},
+                    "loadmix_steps": {"steps": 4, "seg_len": 32, "lengths": [32], "burn_in": 32, "keys": [4, 8, 16]},
+                    "tbptt": {"steps": 4, "seg_len": 32, "lengths": [32, 64], "burn_in": 0}},
+        "budget": {"cpu_core_hours_cap": 5.0},
+        **overrides,
+    }
+    path = root / "tiny2.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
 class ConfirmatoryStreamAccess(AssertionError):
     """A test derived a protected-split seed from a registered master seed."""
 
 
 def _guarded_seed_preimage(original):
     def guarded(master_seed, split, *args, **kwargs):
-        if master_seed in REAL_MASTER_SEEDS and isinstance(split, str) and is_protected_split(split):
+        if master_seed in REAL_MASTER_SEEDS and isinstance(split, str) and (
+                is_protected_split(split) or split.startswith(rng.PROTOCOL2_PREFIX)):
             raise ConfirmatoryStreamAccess(f"a test derived a {split!r} seed from the registered master seed {master_seed}; "
                                            f"use FIXTURE_MASTER_SEED ({FIXTURE_MASTER_SEED})")
         return original(master_seed, split, *args, **kwargs)
@@ -70,8 +102,11 @@ DEFAULT_MODEL_PARAMS = {
     "table_threshold": {"h": 2},
     "dual_novelty": {"g_hi": 0.35, "g_lo": 0.03},
     "dual_twopath_rule": {"h": 9},
+    "dual_challenger_rule": {"h": 8.5},
+    "dual_soft_challenger": {"h": 8.5, "c": 0.5, "b": 0.03},
     "table_refute": {"h": 9},
     "sediment_mean_write_matched": {"mean_g": 0.3},
+    "sediment_twopath_fixmix": {"mix": 0.5},
 }
 MODEL_SEED = 11
 

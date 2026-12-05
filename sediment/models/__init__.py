@@ -6,11 +6,26 @@ Every method receives exactly one public view (``MODEL_ROSTER[m].input_view``):
 ``oracle`` reads private targets and ``chance`` is analytical; neither is an
 online memory.
 
-``MODEL_ROSTER``, ``GRIDS`` and ``PRINCIPAL_BASELINE_FAMILIES`` describe the current
-protocol (amendment 1.1.0). ``protocol_roster`` gives the methods, grids and principal
-families registered under a given protocol version; ``ORIGINAL_GRIDS`` and
+``GRIDS`` and ``PRINCIPAL_BASELINE_FAMILIES`` describe the current protocol (amendment
+1.1.0). ``MODEL_ROSTER`` also lists the methods of the development protocol 2.0.0
+(``DEVELOPMENT_METHODS``, grids in ``DEVELOPMENT_GRIDS``), which no earlier protocol
+registers. ``protocol_roster`` gives the methods, grids and principal families
+registered under a given protocol version; ``ORIGINAL_GRIDS`` and
 ``ORIGINAL_PRINCIPAL_FAMILIES`` are those of protocol 1.0.0, which the ``original``
 selection uses.
+
+The learned development methods (``DEVELOPMENT_LEARNED``) train only under the
+development protocol and protocol 2.0.0 (``sediment.protocol2``), each on its own
+training namespace.
+
+``privileged`` methods (``oracle_prev_or_current``, ``oracle_persistence``) read the
+known transition law or a private generator label. They are diagnostics only: no
+protocol grid or principal family may contain them, and validation selection refuses
+them. ``ModelSpec.in_memory_rule`` marks the deterministic rules that read only what
+the learned gates read (the public neural view and the shared ``F``/``S``/``E`` state).
+
+A method may take ``optional`` parameters with a default; ``config_id`` leaves out an
+optional parameter at its default, so both spellings name one configuration.
 """
 
 from __future__ import annotations
@@ -23,7 +38,7 @@ from typing import Any
 
 import torch
 
-from sediment import ORIGINAL_PROTOCOL_VERSION, PROTOCOL_VERSION
+from sediment import DEVELOPMENT_PROTOCOL_VERSION, ORIGINAL_PROTOCOL_VERSION, PROTOCOL_VERSION
 from sediment.config import EnvironmentConfig
 from sediment.data.events import CollatedEpisodes, PublicEventBatch
 from sediment.models.baselines import (
@@ -31,6 +46,7 @@ from sediment.models.baselines import (
     TABLE_THRESHOLD_GRID,
     ChanceReference,
     GatedDeltaSingleMemory,
+    GenericTwoBankMemory,
     OracleBaseline,
     SingleBankMemory,
     TableRefuteBaseline,
@@ -42,6 +58,7 @@ from sediment.models.bayes import (
     BayesPrior,
     CausalBayesianFilter,
 )
+from sediment.models.denoised import DenoisedTwoPathMemory
 from sediment.models.evidence import R_DEFAULT
 from sediment.models.gates import (
     DUAL_INSTANT_MASK,
@@ -61,6 +78,14 @@ from sediment.models.gates import (
     TwoPathRuleGate,
 )
 from sediment.models.memory import TAU, DualBankMemory, EventStep, OnlineMemory, TwoPathMemory
+from sediment.models.rules import (
+    CHALLENGER_H_GRID,
+    RULE_COLD_SLOW_MAX,
+    ChallengerRuleMemory,
+    PersistenceOracleMemory,
+    PosteriorOracleMemory,
+    SoftChallengerRuleMemory,
+)
 from sediment.models.state import MemoryState
 
 ORIGINAL_PRINCIPAL_FAMILIES: tuple[str, ...] = (
@@ -99,6 +124,14 @@ GRIDS: dict[str, tuple[dict[str, Any], ...]] = {
     "dual_twopath_rule": _grid(h=(7, 8, 9, 10)),
 }
 
+# Development protocol 2.0.0: every 1.1.0 grid plus the challenger rules. The no-count
+# rule has no parameter; its grid is the single empty configuration.
+DEVELOPMENT_GRIDS: dict[str, tuple[dict[str, Any], ...]] = {
+    **GRIDS,
+    "dual_challenger_rule": _grid(h=CHALLENGER_H_GRID),
+    "dual_challenger_nocount": _grid(),
+}
+
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -111,15 +144,27 @@ class ModelSpec:
     state_matched: bool  # allocates the shared F/S/E state
     params: tuple[str, ...]  # required ``params`` keys
     description: str
+    privileged: bool = False  # diagnostic oracle: never trained, tuned or a comparator
+    optional: tuple[tuple[str, Any], ...] = ()  # optional ``params`` keys and their defaults
+
+    @property
+    def in_memory_rule(self) -> bool:
+        """A deterministic dual-bank rule that decides from the public neural view and
+        the shared ``F``/``S``/``E`` state only: the same inputs and state as the
+        learned gates. Privileged oracles, eval-only interventions and tables are not."""
+        return (self.family == "dual_bank" and not self.learned and not self.eval_only and not self.privileged
+                and self.input_view == "neural" and self.state_matched)
 
     @property
     def grid(self) -> tuple[dict[str, Any], ...]:
-        """Tuning grid under the current protocol (empty for untuned methods)."""
-        return GRIDS.get(self.method_id, ())
+        """Tuning grid under the protocol that registers the method (empty for untuned
+        methods): the current protocol, or the development protocol for its methods."""
+        return GRIDS.get(self.method_id, DEVELOPMENT_GRIDS.get(self.method_id, ()))
 
 
-def _spec(method_id, family, *, learned=False, eval_only=False, view="neural", prob=True, matched=False, params=(), desc=""):
-    return ModelSpec(method_id, family, learned, eval_only, view, prob, matched, tuple(params), desc)
+def _spec(method_id, family, *, learned=False, eval_only=False, view="neural", prob=True, matched=False, params=(), desc="",
+          privileged=False, optional=()):
+    return ModelSpec(method_id, family, learned, eval_only, view, prob, matched, tuple(params), desc, privileged, tuple(optional))
 
 
 MODEL_ROSTER: dict[str, ModelSpec] = {
@@ -151,9 +196,42 @@ MODEL_ROSTER: dict[str, ModelSpec] = {
         _spec("bayes_known_smoothed", "symbolic", view="symbolic", desc="causal Bayesian filter, ID prior, eps = 1e-6"),
         _spec("oracle", "reference", view="private", desc="private targets; plumbing and ceiling only"),
         _spec("chance", "reference", view="none", desc="analytical 1/V, log V, 1 - 1/V"),
+        # Development protocol 2.0.0.
+        _spec("dual_challenger_rule", "dual_bank", matched=True, params=("h",), optional=(("cold", RULE_COLD_SLOW_MAX),),
+              desc="argmax rules, challenger-only run count, deferred one-hot commit of the previous fast winner"),
+        _spec("dual_challenger_nocount", "dual_bank", matched=True, optional=(("cold", RULE_COLD_SLOW_MAX),),
+              desc="dual_challenger_rule without the run-count commit (E unused)"),
+        _spec("dual_soft_challenger", "dual_bank", matched=True, params=("b", "c", "h"), optional=(("cold", RULE_COLD_SLOW_MAX),),
+              desc="dual_challenger_rule decisions; commit gain c, background gain b toward y on held rows"),
+        _spec("oracle_prev_or_current", "dual_bank", view="symbolic", privileged=True,
+              desc="PRIVILEGED: writes the known-dynamics posterior MAP if it is the current or previous value"),
+        _spec("oracle_persistence", "dual_bank", view="privileged", matched=True, privileged=True,
+              desc="PRIVILEGED: writes the current value when the generator label marks a permanent change"),
+        _spec("sediment_twopath_fixmix", "dual_bank", learned=True, matched=True, params=("mix",),
+              desc="two-path memory, learned g (8->32->1), constant source mix a = mix"),
+        _spec("sediment_denoised", "dual_bank", learned=True, matched=True,
+              desc="two-path gate on 13 inputs (argmax agreements, top-2 margins), challenger trace, one-hot deferred write"),
+        _spec("sediment_denoised_nofeat", "dual_bank", learned=True, matched=True,
+              desc="sediment_denoised with the five categorical inputs zeroed"),
+        _spec("sediment_denoised_nocleanup", "dual_bank", learned=True, matched=True,
+              desc="sediment_denoised with the raw fast read as deferred target"),
+        _spec("sediment_denoised_notrace", "dual_bank", learned=True, matched=True,
+              desc="sediment_denoised with the registered evidence trace"),
+        _spec("generic_twobank", "generic_bank", learned=True, matched=True,
+              desc="F, S, E with learned write strengths and decays from raw reads (3V+1 -> 64 -> 6), no deferred path"),
     )
 }
 
+DEVELOPMENT_LEARNED: tuple[str, ...] = (
+    "sediment_twopath_fixmix", "sediment_denoised", "sediment_denoised_nofeat", "sediment_denoised_nocleanup",
+    "sediment_denoised_notrace", "generic_twobank",
+)
+DEVELOPMENT_METHODS: tuple[str, ...] = (
+    "dual_challenger_rule", "dual_challenger_nocount", "dual_soft_challenger", "oracle_prev_or_current", "oracle_persistence",
+    *DEVELOPMENT_LEARNED,
+)
+IN_MEMORY_RULES: tuple[str, ...] = tuple(m for m, s in MODEL_ROSTER.items() if s.in_memory_rule)
+PRIVILEGED_METHODS: tuple[str, ...] = tuple(m for m, s in MODEL_ROSTER.items() if s.privileged)
 LEARNED_METHODS: tuple[str, ...] = tuple(m for m, s in MODEL_ROSTER.items() if s.learned)
 EVAL_INTERVENTIONS: tuple[str, ...] = tuple(m for m, s in MODEL_ROSTER.items() if s.eval_only)
 ONLINE_METHODS: tuple[str, ...] = tuple(m for m, s in MODEL_ROSTER.items() if s.input_view in ("neural", "wide", "symbolic"))
@@ -167,12 +245,18 @@ AMENDMENT_METHODS: tuple[str, ...] = (*TWO_PATH_METHODS, "dual_novelty", "table_
 
 @dataclass(frozen=True)
 class ProtocolRoster:
-    """Methods, tuning grids and principal families registered under one protocol."""
+    """Methods, tuning grids and principal families registered under one protocol.
+    Privileged diagnostics may be listed as methods but never tuned or principal."""
 
     version: str
     methods: tuple[str, ...]
     grids: Mapping[str, tuple[dict[str, Any], ...]]
     principal_families: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        refused = sorted(m for m in (*self.grids, *self.principal_families) if MODEL_ROSTER[m].privileged)
+        if refused:
+            raise ValueError(f"protocol {self.version}: privileged diagnostics cannot be tuned or principal: {refused}")
 
     @property
     def learned(self) -> tuple[str, ...]:
@@ -188,10 +272,13 @@ class ProtocolRoster:
 
 
 def protocol_roster(version: str) -> ProtocolRoster:
+    if version == DEVELOPMENT_PROTOCOL_VERSION:
+        return ProtocolRoster(version, tuple(MODEL_ROSTER), DEVELOPMENT_GRIDS, PRINCIPAL_BASELINE_FAMILIES)
     if version == PROTOCOL_VERSION:
-        return ProtocolRoster(version, tuple(MODEL_ROSTER), GRIDS, PRINCIPAL_BASELINE_FAMILIES)
+        methods = tuple(m for m in MODEL_ROSTER if m not in DEVELOPMENT_METHODS)
+        return ProtocolRoster(version, methods, GRIDS, PRINCIPAL_BASELINE_FAMILIES)
     if version == ORIGINAL_PROTOCOL_VERSION:
-        methods = tuple(m for m in MODEL_ROSTER if m not in AMENDMENT_METHODS)
+        methods = tuple(m for m in MODEL_ROSTER if m not in AMENDMENT_METHODS and m not in DEVELOPMENT_METHODS)
         return ProtocolRoster(version, methods, ORIGINAL_GRIDS, ORIGINAL_PRINCIPAL_FAMILIES)
     raise KeyError(f"no method roster for protocol {version!r}")
 
@@ -207,17 +294,22 @@ def _format(value: Any) -> str:
 
 
 def config_id(method_id: str, params: Mapping[str, Any] | None = None) -> str:
-    """Stable id: ``method_id`` or ``method_id__k1=v1__k2=v2`` (keys sorted)."""
+    """Stable id: ``method_id`` or ``method_id__k1=v1__k2=v2`` (keys sorted). Optional
+    parameters at their default are left out."""
     if method_id not in MODEL_ROSTER:
         raise KeyError(f"unknown method {method_id!r}")
+    defaults = dict(MODEL_ROSTER[method_id].optional)
+    params = {k: v for k, v in (params or {}).items() if not (k in defaults and v == defaults[k])}
     if not params:
         return method_id
     return method_id + "".join(f"__{k}={_format(params[k])}" for k in sorted(params))
 
 
 def _check_params(spec: ModelSpec, params: Mapping[str, Any]) -> None:
-    if set(params) != set(spec.params):
-        raise ValueError(f"{spec.method_id} needs params {sorted(spec.params)}, got {sorted(params)}")
+    required, optional = set(spec.params), {k for k, _ in spec.optional}
+    if not required <= set(params) <= required | optional:
+        shown = sorted(required) + [f"{k}?" for k in sorted(optional)]
+        raise ValueError(f"{spec.method_id} needs params {shown}, got {sorted(params)}")
 
 
 def _dual(method_id: str, gate, *, V: int, d_k: int, R: int, tau: float, **kw) -> DualBankMemory:
@@ -244,10 +336,11 @@ def build_model(
     spec = MODEL_ROSTER[method_id]
     params = dict(params or {})
     _check_params(spec, params)
+    params = {**dict(spec.optional), **params}
     needs_seed = spec.learned or method_id == "sediment_shuffle_evidence"
     if needs_seed and seed is None:
         raise ValueError(f"{method_id} needs a seed")
-    if spec.family == "symbolic" and K is None:
+    if (spec.family == "symbolic" or method_id == "oracle_prev_or_current") and K is None:
         raise ValueError(f"{method_id} needs K")
 
     def construct():
@@ -282,6 +375,24 @@ def build_model(
             return TwoPathMemory(method_id, TwoPathMLP(zero_features=TWO_PATH_NO_EVIDENCE_MASK), **dual)
         if method_id == "dual_twopath_rule":
             return TwoPathMemory(method_id, TwoPathRuleGate(params["h"]), **dual)
+        if method_id == "sediment_twopath_fixmix":
+            return TwoPathMemory(method_id, TwoPathMLP(mix=False, fixed_mix=float(params["mix"])), **dual)
+        if method_id.startswith("sediment_denoised"):
+            ablation = method_id.removeprefix("sediment_denoised")
+            flags = {"": {}, "_nofeat": {"features": False}, "_nocleanup": {"cleanup": False}, "_notrace": {"trace": False}}[ablation]
+            return DenoisedTwoPathMemory(method_id, **flags, **dual)
+        if method_id == "generic_twobank":
+            return GenericTwoBankMemory(V=V, d_k=d_k, tau=tau)
+        if method_id == "dual_challenger_rule":
+            return ChallengerRuleMemory(method_id, h=params["h"], cold=params["cold"], **dual)
+        if method_id == "dual_challenger_nocount":
+            return ChallengerRuleMemory(method_id, h=None, count=False, cold=params["cold"], **dual)
+        if method_id == "dual_soft_challenger":
+            return SoftChallengerRuleMemory(method_id, h=params["h"], c=params["c"], b=params["b"], cold=params["cold"], **dual)
+        if method_id == "oracle_prev_or_current":
+            return PosteriorOracleMemory(method_id, K=K, prior=bayes_prior, **dual)
+        if method_id == "oracle_persistence":
+            return PersistenceOracleMemory(method_id, **dual)
         if method_id == "sediment_shuffle_evidence":
             return _dual(method_id, LearnedGateMLP(), shuffle=ShuffleEvidenceContext(method_id, seed), **dual)
         if method_id == "sediment_mean_write_matched":
@@ -324,6 +435,8 @@ def select_view(collated: CollatedEpisodes, method_id: str) -> PublicEventBatch:
         return collated.public_wide
     if view == "symbolic":
         return collated.public_symbolic
+    if view == "privileged":
+        return collated.privileged_view
     raise ValueError(f"{method_id} is not an online memory and takes no public view")
 
 
@@ -346,8 +459,13 @@ def make_intervention(method_id: str, trained: DualBankMemory, *, seed: int | No
 
 __all__ = [
     "AMENDMENT_METHODS",
+    "DEVELOPMENT_GRIDS",
+    "DEVELOPMENT_LEARNED",
+    "DEVELOPMENT_METHODS",
+    "PRIVILEGED_METHODS",
     "EVAL_INTERVENTIONS",
     "GRIDS",
+    "IN_MEMORY_RULES",
     "LEARNED_METHODS",
     "LONG_REPORTED_FAMILIES",
     "MODEL_ROSTER",

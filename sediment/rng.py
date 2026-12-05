@@ -37,7 +37,13 @@ EPISODE_SUBSTREAMS: tuple[str, ...] = (
 BATCH_SUBSTREAMS: tuple[str, ...] = ("batch_length",)
 SUBSTREAMS: frozenset[str] = frozenset(EPISODE_SUBSTREAMS + BATCH_SUBSTREAMS)
 
-_TRAIN_SPLIT = re.compile(r"^train_seed_(\d+)$")
+_TRAIN_SPLIT = re.compile(r"^(dev_|v2_)?train_seed_(\d+)$")
+# Training namespace prefix of the development protocol: its streams never coincide with
+# the training streams of a registered confirmatory seed.
+DEVELOPMENT_TRAIN_PREFIX = "dev_"
+# Prefix of every split namespace of protocol 2.0.0 (training, validation, test). No
+# protocol 1.x or development namespace starts with it.
+PROTOCOL2_PREFIX = "v2_"
 
 
 def _field(value: object, what: str) -> str:
@@ -90,11 +96,30 @@ def torch_generator(
     return torch.Generator().manual_seed(int.from_bytes(digest[:8], "little") % (2**63 - 1))
 
 
-def train_split_name(train_seed: int) -> str:
-    """Training namespace shared by every learned model with this training seed."""
+def train_split_name(train_seed: int, *, development: bool = False) -> str:
+    """Training namespace shared by every learned model with this training seed;
+    ``development=True`` gives the separate namespace of the development protocol."""
     if isinstance(train_seed, bool) or not isinstance(train_seed, int) or train_seed < 0:
         raise ValueError(f"train_seed must be a non-negative int, got {train_seed!r}")
-    return f"train_seed_{train_seed}"
+    return f"{DEVELOPMENT_TRAIN_PREFIX if development else ''}train_seed_{train_seed}"
+
+
+def development_split_name(stage: str, purpose: str) -> str:
+    """Evaluation namespace ``dev_<stage>_<purpose>`` of a development stage (for
+    example ``dev_d3_eval``). Registered protocols name no split with the ``dev_``
+    prefix, so these streams never coincide with a registered or protected split."""
+    for name, value in (("stage", stage), ("purpose", purpose)):
+        if not re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", value):
+            raise ValueError(f"{name} must be lower-case words joined by '_', got {value!r}")
+    split = f"{DEVELOPMENT_TRAIN_PREFIX}{stage}_{purpose}"
+    if is_train_split(split):
+        raise ValueError(f"{split!r} is a training namespace")
+    return split
+
+
+def is_development_split(split: str) -> bool:
+    """A development training or evaluation namespace (``dev_`` prefix)."""
+    return split.startswith(DEVELOPMENT_TRAIN_PREFIX)
 
 
 def train_episode_index(batch_idx: int, slot_idx: int) -> str:
@@ -107,6 +132,19 @@ def train_episode_index(batch_idx: int, slot_idx: int) -> str:
 
 def is_train_split(split: str) -> bool:
     return _TRAIN_SPLIT.match(split) is not None
+
+
+def is_development_train_split(split: str) -> bool:
+    match = _TRAIN_SPLIT.match(split)
+    return match is not None and match.group(1) == DEVELOPMENT_TRAIN_PREFIX
+
+
+def protocol2_split_name(purpose: str) -> str:
+    """Split namespace ``v2_<purpose>`` of protocol 2.0.0 (for example ``v2_confirm_test``
+    or ``v2_train_seed_211``)."""
+    if not re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", purpose):
+        raise ValueError(f"purpose must be lower-case words joined by '_', got {purpose!r}")
+    return f"{PROTOCOL2_PREFIX}{purpose}"
 
 
 class EpisodeStreams:

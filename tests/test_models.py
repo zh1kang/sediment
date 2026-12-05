@@ -11,6 +11,9 @@ import torch
 from sediment.data import EventKind, PublicEventBatch, collate_episodes, generate_episode
 from sediment.models import (
     AMENDMENT_METHODS,
+    DEVELOPMENT_GRIDS,
+    DEVELOPMENT_LEARNED,
+    DEVELOPMENT_METHODS,
     EVAL_INTERVENTIONS,
     GRIDS,
     LEARNED_METHODS,
@@ -94,9 +97,10 @@ def test_registry_grids_and_roster():
     assert [g["h"] for g in GRIDS["dual_twopath_rule"]] == [7, 8, 9, 10]
     for family, grid in ORIGINAL_GRIDS.items():
         assert all(g in GRIDS[family] for g in grid), family
-    assert set(LEARNED_METHODS) == ORIGINAL_LEARNED | TWO_PATH_LEARNED
+    assert set(LEARNED_METHODS) == ORIGINAL_LEARNED | TWO_PATH_LEARNED | set(DEVELOPMENT_LEARNED)
+    assert set(DEVELOPMENT_LEARNED) <= set(DEVELOPMENT_METHODS)
     assert set(EVAL_INTERVENTIONS) == {"sediment_shuffle_evidence", "sediment_mean_write_matched"}
-    assert len(ONLINE_METHODS) == 24
+    assert len(ONLINE_METHODS) == 34
     for m in TWO_PATH_LEARNED | {"dual_novelty", "dual_twopath_rule"}:
         spec = MODEL_ROSTER[m]
         assert spec.family == "dual_bank" and spec.state_matched and spec.input_view == "neural" and spec.probabilistic
@@ -117,6 +121,11 @@ def test_protocol_rosters():
     assert not set(AMENDMENT_METHODS) & set(original.methods)
     assert original.grids == ORIGINAL_GRIDS and original.principal_families == ORIGINAL_PRINCIPAL_FAMILIES
     assert current.grids == GRIDS and current.principal_families == PRINCIPAL_BASELINE_FAMILIES
+    assert not set(DEVELOPMENT_METHODS) & (set(current.methods) | set(original.methods))
+    development = protocol_roster("2.0.0")
+    assert set(development.methods) == set(MODEL_ROSTER)
+    assert development.grids == DEVELOPMENT_GRIDS and development.principal_families == PRINCIPAL_BASELINE_FAMILIES
+    assert set(development.tuned_families) - set(current.tuned_families) == {"dual_challenger_rule", "dual_challenger_nocount"}
     with pytest.raises(KeyError):
         protocol_roster("0.9.0")
 
@@ -396,7 +405,9 @@ def test_shared_fast_state_invariant(id_env, id_batch, model_factory):
     for method, (logits, state, _) in runs.items():
         assert torch.equal(logits[qc], ref_logits[qc]), method
         assert torch.equal(state.F, ref_state.F), method
-        if method != "sediment_reset_trace":
+        # reset_trace and the challenger rules and traces write their own evidence recurrence.
+        if method not in ("sediment_reset_trace", "dual_challenger_rule", "dual_challenger_nocount", "dual_soft_challenger",
+                          "sediment_denoised", "sediment_denoised_nofeat", "sediment_denoised_nocleanup"):
             assert torch.equal(state.E, ref_state.E), method
         stable_differs += int(not torch.equal(logits[qs], ref_logits[qs]))
     assert stable_differs >= len(DUAL_METHODS) - 3  # the gate matters for stable queries
@@ -536,7 +547,8 @@ def test_delta_single_exact_recall_on_orthogonal_keys(orth_env, model_factory):
         ("table_threshold", 416, 0), ("bayes_known_exact", 528_384, 0), ("bayes_known_smoothed", 528_384, 0),
         ("sediment_twopath", 8448, 0), ("sediment_twopath_nomix", 8448, 0), ("sediment_twopath_nofeat", 8448, 0),
         ("sediment_twopath_noevid", 8448, 256), ("dual_novelty", 8448, 256), ("dual_twopath_rule", 8448, 0),
-        ("table_refute", 416, 0),
+        ("table_refute", 416, 0), ("dual_challenger_rule", 8448, 0), ("dual_challenger_nocount", 8448, 256),
+        ("oracle_prev_or_current", 8448 + 528_384, 256), ("oracle_persistence", 8448, 256),
     ],
 )
 def test_persistent_byte_accounting(id_env, model_factory, method, allocated, unused):

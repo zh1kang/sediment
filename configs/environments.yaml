@@ -112,3 +112,102 @@ environments:
     visitation: zipf_1.2
     key_mode: random_unit
     eval_horizons: [4096, 16384]
+  # Development load sweep (protocol 2.0.0, development only): keys per dimension
+  # K / d_k in {0.25, 0.5, 1, 2} at d_k in {64, 128}, ID transition law. No registered
+  # configuration references these environments.
+  dev_load_k16_d64:
+    K: 16
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [16384]
+  dev_load_k32_d64:
+    K: 32
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [16384]
+  dev_load_k64_d64:
+    K: 64
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [16384]
+  dev_load_k128_d64:
+    K: 128
+    V: 16
+    d_k: 64
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [16384]
+  dev_load_k32_d128:
+    K: 32
+    V: 16
+    d_k: 128
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [16384]
+  dev_load_k64_d128:
+    K: 64
+    V: 16
+    d_k: 128
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [16384]
+  dev_load_k128_d128:
+    K: 128
+    V: 16
+    d_k: 128
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [16384]
+  dev_load_k256_d128:
+    K: 256
+    V: 16
+    d_k: 128
+    p_perm: 0.04
+    p_temp: 0.12
+    duration_min: 1
+    duration_max: 8
+    p_query: 0.5
+    visitation: uniform
+    key_mode: random_unit
+    eval_horizons: [16384]

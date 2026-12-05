@@ -10,6 +10,14 @@ with at least one query performs one AdamW update on
 present); a segment without queries is skipped and counted. Training stops when
 ``max_optimizer_steps`` updates are done; the rest of that batch is discarded.
 
+Under a development configuration (``config.development``, protocol 2.0.0 without an
+amendment) the batches come from the development training namespace
+``dev_train_seed_<seed>`` instead (``sediment.rng.train_split_name``), so a development
+run never trains on the streams of a registered seed. ``config`` is an
+``ExperimentConfig`` or any object with the same ``training``, ``main_environment``,
+``master_seed``, ``protocol_version``, ``development`` and ``config_hash()`` members
+(the protocol 2.0.0 trainer passes such a view).
+
 Validation (at ``val_eval_steps``) runs on the fixed validation episodes from zero
 state in eval mode under ``torch.no_grad()`` and asserts that the parameter checksum
 is unchanged. ``best.pt`` holds the minimum episode-macro stable-query NLL (ties:
@@ -192,11 +200,17 @@ def full_episode_bptt(training: TrainingConfig, length: int = 256) -> TrainingCo
     return dataclasses.replace(training, train_lengths=(length,), seg_len=length)
 
 
-def learned_config_id(method_id: str, training: TrainingConfig, *, lr: float | None = None) -> str:
-    """``method_id``, with ``__lr=<lr>`` appended for a learning-rate override."""
-    if lr is None or lr == training.lr:
-        return make_config_id(method_id)
-    return make_config_id(method_id, {"lr": float(lr)})
+def learned_config_id(
+    method_id: str, training: TrainingConfig, *, lr: float | None = None, params: Mapping[str, Any] | None = None
+) -> str:
+    """``method_id`` with its architecture ``params`` and, for a learning-rate override,
+    ``__lr=<lr>`` (keys sorted)."""
+    parts = dict(params or {})
+    if "lr" in parts:
+        raise ValueError("'lr' is not an architecture parameter")
+    if lr is not None and lr != training.lr:
+        parts["lr"] = float(lr)
+    return make_config_id(method_id, parts or None)
 
 
 # ---------------------------------------------------------------------------
@@ -248,14 +262,21 @@ def assert_warmup(collated: CollatedEpisodes, K: int) -> None:
 
 
 def evaluate_validation(
-    model: OnlineMemory, collated: CollatedEpisodes, device: torch.device | str = "cpu", *, window: tuple[int, int] | None = None
+    model: OnlineMemory,
+    collated: CollatedEpisodes,
+    device: torch.device | str = "cpu",
+    *,
+    window: tuple[int, int] | None = None,
+    per_episode: bool = False,
 ) -> dict[str, Any]:
     """Validation scores from zero state in eval mode under ``torch.no_grad()``.
 
     Returns episode-macro and query-weighted micro accuracy and NLL for stable and
     current queries. The model always runs over the whole stream; ``window = (start,
     end)`` scores only queries at event indices in ``[start, end)`` (default: every
-    query). The parameter checksum must be unchanged by the pass.
+    query). ``per_episode`` adds ``<query>_accuracy_episodes`` and
+    ``<query>_nll_episodes``: one score per batch row, ``None`` for a row without such a
+    query in the window. The parameter checksum must be unchanged by the pass.
     """
     if window is not None and not 0 <= window[0] < window[1] <= collated.length:
         raise ValueError(f"window {window} is not inside [0, {collated.length}]")
@@ -281,6 +302,8 @@ def evaluate_validation(
     out: dict[str, Any] = {"parameter_checksum": after, "episodes": collated.batch_size, "window": [start, end]}
     for qname, qkind in (("stable", QUERY_STABLE), ("current", QUERY_CURRENT)):
         acc_eps, nll_eps = [], []
+        acc_rows: list[float | None] = [None] * collated.batch_size
+        nll_rows: list[float | None] = [None] * collated.batch_size
         acc_num = nll_num = 0.0
         count = 0
         for b in range(collated.batch_size):
@@ -289,11 +312,16 @@ def evaluate_validation(
                 continue
             s = score_logits(logits_np[b, rows], target[b, rows], probabilistic=probabilistic)
             acc_eps.append(exact_sum(s.correct) / rows.size)
+            acc_rows[b] = acc_eps[-1]
             acc_num += exact_sum(s.correct)
             count += rows.size
             if s.nll is not None:
                 nll_eps.append(exact_sum(s.nll) / rows.size)
+                nll_rows[b] = nll_eps[-1]
                 nll_num += exact_sum(s.nll)
+        if per_episode:
+            out[f"{qname}_accuracy_episodes"] = acc_rows
+            out[f"{qname}_nll_episodes"] = nll_rows
         out[f"{qname}_accuracy_macro"] = math.fsum(acc_eps) / len(acc_eps) if acc_eps else None
         out[f"{qname}_nll_macro"] = math.fsum(nll_eps) / len(nll_eps) if nll_eps else None
         out[f"{qname}_accuracy_micro"] = acc_num / count if count else None
@@ -342,6 +370,7 @@ def load_trained_model(
     seed: int,
     config: ExperimentConfig,
     device: torch.device | str = "cpu",
+    params: Mapping[str, Any] | None = None,
 ) -> OnlineMemory:
     """Rebuild a learned method and load checkpoint weights (frozen, eval mode)."""
     ckpt = load_checkpoint(path, method_id=method_id, config_id=config_id, map_location=device)
@@ -349,7 +378,7 @@ def load_trained_model(
         raise CheckpointError(f"{path}: checkpoint seed {ckpt['seed']} != {seed}")
     if ckpt["config_hash"] != config.config_hash():
         raise CheckpointError(f"{path}: checkpoint config_hash does not match the configuration")
-    model = build_model_for_env(method_id, config.main_environment, seed=seed)
+    model = build_model_for_env(method_id, config.main_environment, seed=seed, params=params)
     model.load_state_dict(ckpt["model_state_dict"])
     model.to(device)
     model.eval()
@@ -407,7 +436,13 @@ class TrainResult:
 
 
 class Trainer:
-    """One learned method, one training seed, one output directory."""
+    """One learned method, one training seed, one output directory.
+
+    Subclasses may change the training stream law (``batch_episodes``) and run an
+    unscored prefix of ``burn_in`` events without gradient before the first segment.
+    """
+
+    burn_in: int = 0
 
     def __init__(
         self,
@@ -420,6 +455,7 @@ class Trainer:
         lr: float | None = None,
         val_episodes: Sequence[EpisodeData] | None = None,
         source: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
     ) -> None:
         spec = MODEL_ROSTER.get(method_id)
         if spec is None or not spec.learned:
@@ -433,13 +469,15 @@ class Trainer:
         self.out_dir = Path(out_dir)
         self.device = resolve_device(device)
         self.lr = float(lr) if lr is not None else self.training.lr
-        self.config_id = learned_config_id(method_id, self.training, lr=lr)
+        self.params = dict(params or {})
+        self.config_id = learned_config_id(method_id, self.training, lr=lr, params=self.params)
+        self.development = config.development
         self.env = config.main_environment
         episodes = list(val_episodes) if val_episodes is not None else validation_episodes(config)
         self.val_collated = collate_episodes(episodes)
         self.val_manifest_hash = episodes_hash(episodes)
         self.config_hash = config.config_hash()
-        self.model = build_model_for_env(method_id, self.env, seed=self.seed).to(self.device)
+        self.model = build_model_for_env(method_id, self.env, seed=self.seed, params=self.params or None).to(self.device)
         params = [p for p in self.model.parameters() if p.requires_grad]
         t = self.training
         self.optimizer = torch.optim.AdamW(params, lr=self.lr, betas=t.betas, eps=t.eps, weight_decay=t.weight_decay)
@@ -559,25 +597,35 @@ class Trainer:
         if is_best:
             self._save("best")
 
-    def _train_batch(self, max_steps: int) -> None:
-        p = self.progress
+    def batch_episodes(self, batch_idx: int) -> list[EpisodeData]:
+        """Training batch ``batch_idx``."""
         t = self.training
-        episodes = generate_train_batch(
+        return generate_train_batch(
             self.env,
             master_seed=self.config.master_seed,
             train_seed=self.seed,
-            batch_idx=p.batch_idx,
+            batch_idx=batch_idx,
             batch_size=t.batch_size,
             lengths=t.train_lengths,
+            development=self.development,
         )
-        collated = collate_episodes(episodes)
+
+    def _train_batch(self, max_steps: int) -> None:
+        p = self.progress
+        t = self.training
+        collated = collate_episodes(self.batch_episodes(p.batch_idx))
         view = select_view(collated, self.method_id).to(self.device)
         kind = collated.kind.to(self.device)
         target = collated.private.target.to(self.device)
         T = collated.length
         state = self.model.initial_state(collated.batch_size, self.device)
         self.model.train()
-        for start in range(0, T, t.seg_len):
+        if self.burn_in:
+            if self.burn_in >= T:
+                raise ValueError(f"burn-in {self.burn_in} leaves no scored events in a stream of {T}")
+            with torch.no_grad():
+                _, state, _ = self.model(view.window(0, self.burn_in), state)
+        for start in range(self.burn_in, T, t.seg_len):
             if p.step >= max_steps:
                 break
             end = min(start + t.seg_len, T)
@@ -701,8 +749,11 @@ def train_model(
     max_batches: int | None = None,
     val_episodes: Sequence[EpisodeData] | None = None,
     source: Mapping[str, Any] | None = None,
+    params: Mapping[str, Any] | None = None,
 ) -> TrainResult:
     """Train one learned method for one seed (see module docstring). ``source`` is the
-    code state (``git_commit``, ``git_dirty``) recorded in the ``.done`` provenance."""
-    trainer = Trainer(config, method_id, seed, out_dir, device=device, lr=lr, val_episodes=val_episodes, source=source)
+    code state (``git_commit``, ``git_dirty``) recorded in the ``.done`` provenance;
+    ``params`` are the architecture parameters of a parameterized learned method."""
+    trainer = Trainer(config, method_id, seed, out_dir, device=device, lr=lr, val_episodes=val_episodes, source=source,
+                      params=params)
     return trainer.run(resume_from=resume_from, max_batches=max_batches)

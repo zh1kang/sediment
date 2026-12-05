@@ -45,7 +45,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from sediment import ORIGINAL_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION
+from sediment import DEVELOPMENT_PROTOCOL_VERSION, ORIGINAL_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION
 from sediment.config import ExperimentConfig, load_resolved_config, resolved_config_yaml
 from sediment.data.events import EpisodeData, EventKind, collate_episodes
 from sediment.data.generator import (
@@ -309,9 +309,13 @@ def tradeoff_families(roster: ProtocolRoster) -> tuple[str, ...]:
     return tuple(f for f in roster.principal_families if f in roster.grids)
 
 
-def require_current_protocol(config: ExperimentConfig, action: str) -> None:
+def require_current_protocol(config: ExperimentConfig, action: str, *, allow_development: bool = False) -> None:
     """Runs, tuning and freezes use the protocol this code implements; configurations of
-    earlier protocols load only so that their existing runs can be reported."""
+    earlier protocols load only so that their existing runs can be reported. The
+    development protocol may only train and tune (``allow_development``) on development
+    namespaces; it can never run or freeze."""
+    if allow_development and config.protocol_version == DEVELOPMENT_PROTOCOL_VERSION:
+        return
     if config.protocol_version != PROTOCOL_VERSION:
         raise ProtocolError(f"{action} needs protocol {PROTOCOL_VERSION}; the configuration is protocol {config.protocol_version}")
 
@@ -395,8 +399,13 @@ def train_unit(
     device: torch.device | str = "cpu",
     lr: float | None = None,
     val_episodes: Sequence[EpisodeData] | None = None,
+    params: Mapping[str, Any] | None = None,
 ) -> TrainResult:
     """Train one learned model idempotently.
+
+    The current protocol and the development protocol may train; the development
+    protocol trains on its own namespace (``dev_train_seed_<seed>``) and validates on
+    the unprotected validation splits.
 
     A unit with a valid ``.done`` returns its recorded result; a unit with ``last.pt``
     resumes from that batch boundary. A unit interrupted before its first completed
@@ -404,9 +413,10 @@ def train_unit(
     restarts from the initial state. The git commit and dirty flag of the repository
     are recorded in the ``.done`` provenance.
     """
+    require_current_protocol(config, "train", allow_development=True)
     out_dir = Path(out_dir)
     git = git_state()
-    kw = dict(device=device, lr=lr, val_episodes=val_episodes,
+    kw = dict(device=device, lr=lr, val_episodes=val_episodes, params=params,
               source={"git_commit": git["git_commit"], "git_dirty": git["git_dirty"]})
     if (out_dir / DONE_SENTINEL).exists():
         return train_model(config, method_id, seed, out_dir, **kw)
@@ -544,7 +554,7 @@ def tune_baselines(
     (whole stream) and on the ``validation_long`` streams (final quarter), and write the
     immutable ``tuning.json``. Validation only: no test, OOD, or diagnostic stream is
     generated here."""
-    require_current_protocol(config, "tune")
+    require_current_protocol(config, "tune", allow_development=True)
     roster = roster_for(config)
     out_path = Path(out_dir) / TUNING_FILE
     sets = validation_sets(config, manifest)
