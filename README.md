@@ -60,6 +60,26 @@ Flags that research.md 11 does not list:
 
 Exit codes: 0 success, 1 verification failure, 2 run finished with recorded failures or skipped units, 3 refused (budget cap, protocol, selection gate, manifest, immutable artifact, or report integrity check).
 
+### Protocol 2.0.0
+
+`configs/confirm2.yaml` names `amendments/2.0.0.md`.
+For this configuration, `freeze`, `run` and `report` use `sediment/protocol2`; the other commands refuse it.
+
+```bash
+python -m sediment.cli freeze --config configs/confirm2.yaml --out artifacts/confirm2/protocol.json --threads 1
+python -m sediment.cli run --config configs/confirm2.yaml --protocol artifacts/confirm2/protocol.json --out artifacts/confirm2 --stage tune --index 0 --threads 1
+python -m sediment.cli report --input artifacts/confirm2 --out artifacts/confirm2_report
+```
+
+- `freeze` takes no `--pilot`. It writes `validation_manifest.json` beside `protocol.json`.
+- `run --stage` takes `tune`, `train`, `select`, `eval-rules`, `eval-learned` or `all` (the default); `--index` runs one unit of the stage. The stages run on CPU only.
+- `select` seals `selection.json` (the re-tuned rules R*(L), the load-blind rule, the learned choices and the checkpoint hashes) and only then writes `test_manifest.json`.
+- `select` refuses to seal a selection when `test_manifest.json` or any evaluation output exists.
+  It prints `selection_sha256`; the owner may timestamp this hash publicly before the `eval-rules` and `eval-learned` stages.
+- A training unit with a non-finite loss, gradient or validation score writes `failed.json` and is not retried; the amendment (sections 3.2 and 6.1) gives how the report treats it.
+- The H1 claim compares M with the best of the registered 860-configuration pool of nine hand-rule families, not with every possible in-memory rule.
+- `report` detects a 2.0.0 run from its `config.resolved.yaml`.
+
 ## Configurations
 
 | config | purpose | evaluation split | budget cap |
@@ -67,6 +87,7 @@ Exit codes: 0 success, 1 verification failure, 2 run finished with recorded fail
 | `configs/smoke.yaml` | fast CPU plumbing check of every stage | `pilot_eval` | 0.5 CPU core-hours |
 | `configs/pilot.yaml` | exploratory pilot, 2 seeds | `pilot_eval` | 3 GPU-hours or 6 CPU core-hours |
 | `configs/confirm.yaml` | confirmatory run, 5 seeds, needs `protocol.json` | `confirm_test` | 12 GPU-hours or 48 CPU core-hours |
+| `configs/confirm2.yaml` | protocol 2.0.0 confirmatory run, 8 seeds, 9 load environments | `v2_confirm_test` | 237 CPU core-hours |
 
 Environments are in `configs/environments.yaml` (ID, orthogonal keys, and six OOD shifts).
 
@@ -84,6 +105,7 @@ sediment/
   metrics.py          exact numerators and denominators, strata, calibration, delay, leak checks
   statistics.py       two-way paired bootstrap (seed x episode, 5,000 draws) and decision rules
   pipeline.py         run directories, tuning, evaluation plan, `run` and `freeze`
+  protocol2/          protocol 2.0.0: configuration, design, decision rules, freeze, run stages, report
   profile.py          measured throughput and memory; projected cost against the cap
   report.py           integrity checks, H1 to H4 statistics, figures, report.md, summary.json
   verify.py           checks behind `verify`
@@ -140,6 +162,10 @@ The default job is a CPU job with `--constraint=icelake`, 1 CPU, 32 GB and 8 hou
 For a GPU job, request the GPU and do not name a partition: Della rejects an explicit `gpu` or `gputest` partition and picks it from the request.
 Use `--constraint=genoa` for the other CPU node type, but keep one constraint for the manifest, freeze, confirmatory run and report.
 `run` resumes after a time limit; submit the same command again.
+
+Protocol 2.0.0 runs on `genoa` with one CPU per unit.
+`scripts/della_confirm2_submit.sh` submits freeze, tune, train, select, eval-rules, eval-learned and report as one chain (`afterok`) of `scripts/della_confirm2.slurm` jobs.
+Run it only on the registered, committed commit with a clean tree.
 
 ## Scope and limitations
 

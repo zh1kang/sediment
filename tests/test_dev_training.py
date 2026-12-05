@@ -50,11 +50,17 @@ def test_development_training_namespace():
 
 def _registered_splits() -> tuple[set[str], tuple[str, ...]]:
     """Split names and split prefixes that the registered and development configs use."""
+    from sediment.protocol2.config import is_protocol2_file, load_protocol2_config
+    from sediment.protocol2.design import split_namespaces
     from sediment.train import VALIDATION_LONG_SPLIT, VALIDATION_SPLIT
 
     names, prefixes = {VALIDATION_SPLIT, VALIDATION_LONG_SPLIT}, []
     for path in sorted(CONFIG_DIR.glob("*.yaml")):
         if path.name == "environments.yaml":
+            continue
+        if is_protocol2_file(path):
+            ns = split_namespaces(load_protocol2_config(path))
+            names |= {ns["checkpoint_validation"], ns["rule_validation"], ns["test"], ns["targeted"], *ns["train"]}
             continue
         ev = load_experiment_config(path).evaluation
         names |= {ev.split, ev.diagnostic_split}

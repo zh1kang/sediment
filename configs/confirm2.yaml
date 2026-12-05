@@ -1,0 +1,38 @@
+# Registered configuration of protocol 2.0.0 (amendments/2.0.0.md).
+# master_seed 20261205 is new: every 1.x and development stream used 20261203, and
+# the 2.0.0 splits use the v2_ namespaces, so no 2.0.0 stream equals an earlier stream.
+# Training seeds are disjoint from 11, 23, 37, 41, 53, 101, 103 and 999.
+schema_version: "1.0.0"
+name: confirm2
+protocol_version: "2.0.0"
+amendment: amendments/2.0.0.md
+master_seed: 20261205
+horizon: 16384
+natural_environment: id
+load_environments: [load_k16_d64, load_k32_d64, load_k64_d64, load_k128_d64, load_k32_d128, load_k64_d128, load_k128_d128,
+                    load_k256_d128]
+orthogonal_environments: [id, load_k64_d64, load_k128_d128]
+h1_primary: load_k64_d64
+h1_replication: load_k128_d128
+streams:
+  checkpoint_validation: 16
+  rule_validation: 16
+  rule_validation_h1: 32
+  test: 64
+  test_h1: 96
+  targeted_cases: 128
+training:
+  seeds: [211, 223, 227, 229, 233, 239, 241, 251]
+  batch_size: 16
+  lr: 3.0e-3
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+  checkpoint_checks: 8
+recipes:
+  burnin_steps: {steps: 2048, seg_len: 512, lengths: [512], burn_in: 2048}
+  loadmix_steps: {steps: 2048, seg_len: 512, lengths: [512], burn_in: 2048, keys: [16, 32, 64, 128]}
+  tbptt: {steps: 4096, seg_len: 128, lengths: [256, 512], burn_in: 0}
+budget:
+  cpu_core_hours_cap: 237.0  # 1.5 x the projection (157.6, amendment 2.0.0, section 10), rounded up

@@ -53,6 +53,7 @@ from sediment.data.schedules import (
     generate_targeted_suite,
     idle_gap_episode,
 )
+from sediment.protocol2.config import load_protocol2_config
 from sediment.rng import (
     EPISODE_SUBSTREAMS,
     STATISTICS_SEED,
@@ -116,6 +117,8 @@ def test_environment_table_matches_plan(environments):
     for d in (64, 128):
         for K in (d // 4, d // 2, d, 2 * d):
             expected[f"dev_load_k{K}_d{d}"] = (K, 16, d, 0.04, 0.12, 1, 8, 0.5, "uniform", "random_unit", (16384,))
+            # The same load sweep under the protocol 2.0.0 names (configs/confirm2.yaml).
+            expected[f"load_k{K}_d{d}"] = (K, 16, d, 0.04, 0.12, 1, 8, 0.5, "uniform", "random_unit", (16384,))
     assert set(environments) == set(expected)
     for name, row in expected.items():
         e = environments[name]
@@ -909,7 +912,8 @@ def test_pilot_namespaces_disjoint_from_confirm():
 
 def test_tests_never_derive_confirmatory_seeds_from_the_registered_master_seed(environments, smoke_config):
     env = environments["id"]
-    assert REAL_MASTER_SEEDS == {load_experiment_config(CONFIG_DIR / f"{n}.yaml").master_seed for n in ("smoke", "pilot", "confirm")}
+    assert REAL_MASTER_SEEDS == {load_experiment_config(CONFIG_DIR / f"{n}.yaml").master_seed for n in ("smoke", "pilot", "confirm")} | {
+        load_protocol2_config(CONFIG_DIR / "confirm2.yaml").master_seed}
     for split in ("confirm_test", "confirm_ood_long_bursts", "diagnostic_confirm"):
         with pytest.raises(ConfirmatoryStreamAccess):
             generate_episode(env, 128, master_seed=next(iter(REAL_MASTER_SEEDS)), split=split, episode_index=0)
