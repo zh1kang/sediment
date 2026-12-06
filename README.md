@@ -1,176 +1,138 @@
 # sediment
 
-Learned memory consolidation under long-horizon distribution shifts.
+**Learned Memory Consolidation Under Long-Horizon Distribution Shifts**
 
-`sediment` is a standalone PyTorch reference implementation of a bounded recurrent memory.
-A fast delta-rule bank `F`, a slow delta-rule bank `S`, a bounded evidence trace `E`, and a small learned gate (289 parameters) decide when an observation is consolidated into `S`.
-The repository trains and evaluates this model against matched-memory, single-bank, symbolic and Bayesian baselines on deterministic synthetic key-value streams.
+`sediment` is a standalone, preregistered PyTorch study investigating **when** a bounded recurrent fast-weight memory should consolidate transient observations into a persistent memory bank. Given an online stream of key–value observations where keys experience both temporary overrides ($1\text{–}8$ observations before reverting) and permanent shifts, a tiny learned controller (~289–354 parameters) gates writes between a fast delta-rule associative bank $F$ and a slow delta-rule associative bank $S$ (8,448 bytes/stream total state) — trained on short horizons ($\le 512$ scored events) and evaluated zero-shot out to **16,384 events** ($32\times$ longer) with frozen weights.
 
-The specification is [research.md](research.md) (immutable).
-The implementation plan is [FINAL_PLAN.md](FINAL_PLAN.md).
-Context from the literature is in [related_work.md](related_work.md).
+- **Specification**: [`research.md`](research.md) (immutable protocol `1.0.0`) · [`FINAL_PLAN.md`](FINAL_PLAN.md) · [`related_work.md`](related_work.md)
+- **Preregistered Amendments**: [`amendments/1.1.0.md`](amendments/1.1.0.md) (tag `protocol-1.1.0`) · [`amendments/2.0.0.md`](amendments/2.0.0.md) (tag `protocol-2.0.0`)
+- **Full Confirmatory Reports**: [`results/protocol-1.1.0/report.md`](results/protocol-1.1.0/report.md) · [`results/protocol-2.0.0/report.md`](results/protocol-2.0.0/report.md)
 
-## Installation
+---
 
-Python 3.11 or later.
+## Headline Results
 
-```bash
-pip install -e '.[dev]'
-```
+All confirmatory endpoints measure **episode-macro stable-query accuracy over the final quarter of held-out 16,384-event streams** (events `12,288..16,383`), paired with 95% two-way bootstrap confidence intervals (`training seed × episode`, 5,000 draws) under cryptographically sealed validation selections created prior to test-stream generation.
 
-This installs `torch`, `numpy`, `pyyaml`, `matplotlib`, `pytest`, and the console script `sediment` (the same as `python -m sediment.cli`).
-A GPU is not required.
-All tests run on CPU.
+### 1. Protocol 1.1.0 — Long-Horizon Extrapolation & Two-Path Consolidation (`H1 Supported`)
+At the default load ($K=32$ keys in $d_k=64$ dimensions, 5 seeds × 64 test streams), two-path learned consolidation (`sediment_twopath`, 354 parameters) extrapolates cleanly from $\le 512$-event training to 16,384-event streams:
 
-## Usage
+| Comparison (`A − B`, 16,384-event final quarter) | Estimate [95% CI] | Verdict |
+|---|---|---|
+| **H1 (Primary)**: `sediment_twopath` vs. best long-val principal (`dual_novelty`) | **+2.75 pp [+2.15, +3.36]** | **Supported** ($\ge +2.0\text{ pp}$, CI $> 0$) |
+| **H1-orig**: original `sediment` vs. 512-val principal (`dual_fixed`, $c=0.03$) | **+8.60 pp [+7.81, +9.34]** | **Supported** |
+| **H1-rule**: `sediment_twopath` vs. tuned two-path hand rule (`dual_twopath_rule`, $h=9$) | **+1.75 pp [+1.11, +2.39]** | Positive (descriptive) |
+| **H3-mix**: `sediment_twopath` vs. current-only write ablation (`nomix`, $a=0$) | **+5.75 pp [+5.28, +6.24]** | **Supported** |
+| **H4**: Advantage across horizons (`4,096` final Q: `+2.29 pp`; `16,384` Q2/Q3/Q4 all $> 0$) | **+2.75 pp [+2.15, +3.36]** | **Supported** |
 
-```bash
-python -m sediment.cli verify --config configs/smoke.yaml
-pytest -q
-python -m sediment.cli profile --config configs/pilot.yaml --device auto
-python -m sediment.cli manifest --config configs/pilot.yaml --split pilot_eval --out artifacts/manifests/pilot.json
-python -m sediment.cli train --config configs/pilot.yaml --model sediment --seed 11 --out artifacts/pilot/sediment/11
-python -m sediment.cli tune --config configs/pilot.yaml --out artifacts/pilot/baselines
-python -m sediment.cli run --config configs/pilot.yaml --out artifacts/pilot
-python -m sediment.cli report --input artifacts/pilot --out artifacts/pilot/report
-python -m sediment.cli report --input artifacts/pilot-1.1.0 --out artifacts/pilot-1.1.0/report  # must exist before freeze
-python -m sediment.cli freeze --config configs/confirm.yaml --pilot artifacts/pilot-1.1.0 --out artifacts/confirm/protocol.json
-python -m sediment.cli run --config configs/confirm.yaml --protocol artifacts/confirm/protocol.json --out artifacts/confirm
-python -m sediment.cli report --input artifacts/confirm --out artifacts/confirm/report
-```
+![Horizon extrapolation across 512 to 16,384 events](results/protocol-1.1.0/figures/fig1_horizon_curves.png)
 
-| command | what it does |
-|---|---|
-| `verify` | Analytical checks (delta write, orthogonal interference, evidence trace, Bayesian brute force, prefix consistency, causality) and a tiny training and evaluation cycle. |
-| `profile` | Measures generator, forward and BPTT throughput and memory, then projects the cost of the full run against the budget cap. `--out` writes `resources.json`. |
-| `manifest` | Writes a deterministic, immutable split manifest with public-stream and target hashes. `--split` takes `all`, a section name (`test`, `ood/<env>`, `diagnostic/<suite>`) or a split namespace. |
-| `train` | Trains one learned model. It resumes at batch boundaries. `--lr` is a recorded learning-rate override for validation-only sensitivity studies. |
-| `tune` | Scores every deterministic baseline grid on validation and writes the sealed `tuning.json`. |
-| `run` | Budget check, manifest, training of every learned method and seed, tuning, sealed validation selection, then every evaluation unit. It resumes and never overwrites completed artifacts. |
-| `freeze` | Writes the sealed confirmatory `protocol.json` and the confirm manifest before any confirmatory test access. |
-| `report` | Rebuilds `report.md`, `summary.json` and eight figures from the raw artifacts only. It never trains, tunes or evaluates a model. |
+---
 
-Flags that research.md 11 does not list:
+### 2. Protocol 2.0.0 — Stress Test Across Memory Loads vs. 860 Per-Load Tuned Hand Rules (`H1 Not Supported` on 2 pp bar; consistent positive gain at $K/d_k \le 1$)
 
-- `--log-level` (all commands).
-- `--threads N` (commands that compute) sets `torch.set_num_threads`. CPU core-hours are wall time multiplied by this count. On CPU, `--threads 1` is usually best: the per-event recurrence does not speed up with more threads.
-- `run --override-cap` runs although the projected cost exceeds the cap. The override is recorded in `metadata.json`.
-- `run --skip-ood` and `run --skip-diagnostics` leave those conditions unexecuted. The report lists them as not executed.
-- `freeze --allow-dirty` freezes from a dirty git tree. Use it only for non-confirmatory checks.
+Protocol 2.0.0 tested a much stricter question across 8 fresh seeds and 9 load environments ($K/d_k \in \{0.25, 0.5, 1.0, 2.0\}$ at $d_k \in \{64, 128\}$): can **one** frozen gate $M$ (`sediment_denoised_notrace`, trained *only* at $K=32, d_k=64$) beat an adversarial pool of **860 hand-rule configurations across 9 rule families**, where the comparator $R^*(L)$ is **re-tuned separately on validation streams at every load $L$**?
 
-Exit codes: 0 success, 1 verification failure, 2 run finished with recorded failures or skipped units, 3 refused (budget cap, protocol, selection gate, manifest, immutable artifact, or report integrity check).
+| Load Cell | $K$ | $d_k$ | $K/d_k$ | Learned Gate $M$ (%) | Per-Load Tuned $R^*(L)$ (%) | $M - R^*(L)$ (pp, 95% CI) | $M -$ Load-Blind Rule (pp) |
+|---|---:|---:|---:|---:|---:|---|---|
+| `load_k16_d64` | 16 | 64 | 0.25 | **85.81** | 85.16 | **+0.65** [+0.40, +0.90] | **+0.92** [+0.66, +1.19] |
+| `load_k32_d128` | 32 | 128 | 0.25 | **85.54** | 84.84 | **+0.70** [+0.45, +0.96] | **+1.19** [+0.92, +1.46] |
+| `id` *(H1b, normal)* | 32 | 64 | 0.50 | **84.11** | 82.53 | **+1.58** [+1.27, +1.89] *(pass)* | **+1.34** [+1.08, +1.61] |
+| `load_k32_d64` | 32 | 64 | 0.50 | **84.32** | 83.07 | **+1.25** [+0.90, +1.61] | **+1.25** [+0.90, +1.61] |
+| `load_k64_d128` | 64 | 128 | 0.50 | **84.44** | 83.48 | **+0.96** [+0.67, +1.24] | **+0.93** [+0.64, +1.22] |
+| `load_k64_d64` *(H1a, unit)* | 64 | 64 | 1.00 | **74.52** | 73.14 | **+1.38** [+0.91, +1.84] *(fail <2 pp)* | **+6.83** [+6.38, +7.31] |
+| `load_k128_d128` *(unit rep.)* | 128 | 128 | 1.00 | **74.82** | 73.03 | **+1.79** [+1.17, +2.38] | **+6.10** [+5.52, +6.69] |
+| `load_k128_d64` *(overfull)* | 128 | 64 | 2.00 | 49.31 | **63.91** | **−14.61** [−15.50, −13.75] | +9.45 [+8.63, +10.20] |
+| `load_k256_d128` *(overfull)* | 256 | 128 | 2.00 | 50.42 | **64.21** | **−13.79** [−14.82, −12.73] | +9.28 [+8.35, +10.12] |
 
-### Protocol 2.0.0
+![Accuracy across memory loads](results/protocol-2.0.0/figures/fig1_load_sweep.png)
+![Delta per load with 95% confidence intervals](results/protocol-2.0.0/figures/fig2_delta_per_load.png)
 
-`configs/confirm2.yaml` names `amendments/2.0.0.md`.
-For this configuration, `freeze`, `run` and `report` use `sediment/protocol2`; the other commands refuse it.
+### Key Scientific Takeaways
 
-```bash
-python -m sediment.cli freeze --config configs/confirm2.yaml --out artifacts/confirm2/protocol.json --threads 1
-python -m sediment.cli run --config configs/confirm2.yaml --protocol artifacts/confirm2/protocol.json --out artifacts/confirm2 --stage tune --index 0 --threads 1
-python -m sediment.cli report --input artifacts/confirm2 --out artifacts/confirm2_report
-```
+1. **Consistent zero-shot gain up to unit load ($K \le d_k$), below the 2 pp practical threshold under single-load training**:
+   - A single gate trained at $K/d_k = 0.5$ outperformed all 860 per-load re-tuned hand rules in **all 7 cells with $K/d_k \le 1$** (`+0.65` to `+1.79 pp`, every 95% CI strictly $> 0$), and beat the best single load-blind hand rule by **+6.10 to +6.83 pp** at unit load.
+   - However, because `+1.38 pp` at `load_k64_d64` fell short of the preregistered `+2.0 pp` effect threshold (shrinking from `+2.46 pp` in development), the registered intersection-union **H1 of 2.0.0 is not supported**.
+2. **Associative key interference is the primary bottleneck**:
+   - Replacing random unit vectors with **orthogonal keys** at unit load ($K = d_k$) expands the learned gate's margin from `+1.38/+1.79 pp` to **+8.28 pp [+7.87, +8.67]** ($d_k=64$) and **+12.22 pp [+11.62, +12.80]** ($d_k=128$).
+3. **Why multi-load training (`loadmix`) closed the gap**:
+   - In our preregistered `loadmix` control (same architecture and 2,048-step budget, sampling $K \in \{16, 32, 64, 128\}$ per training batch instead of fixing $K=32$), accuracy jumped **+1.64 pp [+1.30, +2.00]** above $M$ at `load_k64_d64` (**~+3.02 pp** above $R^*(L)$) and **+1.40 pp [+0.99, +1.85]** above $M$ at `load_k128_d128` (**~+3.19 pp** above $R^*(L)$). Because `loadmix` was registered as a secondary control, this remains a hypothesis for future confirmation rather than a confirmed H1 claim.
+4. **Architectural mechanisms that mattered**:
+   - **Deferred previous-value write (`twopath` mix)**: When a key transitions $A \to B \to C$, observing $C$ proves $B$ was not a temporary override reverting to $A$. Allowing the gate to write a learned convex combination $(1 - a)v + a\,\text{cleanup}(f_{\text{old}})$ into $S$ contributed **+5.74 pp** on `id` and **+1.93 to +2.56 pp** over no-mix and fixed-mix ablations across loads.
+   - **Mature-state burn-in training (`burnin_steps`)**: Running a 2,048-event unscored burn-in before each 512-event TBPTT segment improved long-horizon accuracy by **+4.38 to +5.80 pp** over short-stream-only TBPTT.
+   - **Structured inductive bias**: A generic learned two-bank memory (`generic_twobank`) underperformed by **−2.79 to −7.55 pp**.
+5. **Hard scope boundaries & failure modes**:
+   - **Overcapacity ($K/d_k = 2$)**: When storing twice as many random keys as vector dimensions, cross-talk corrupts fast reads and decisive consolidation loses by **−13.8 to −14.6 pp** to small-step novelty averaging (`dual_novelty`, $g_{\text{hi}}=0.10, g_{\text{lo}}=0.005$).
+   - **Symbolic lookup vs. distributed fast weights**: When exact key IDs are available, a 416-byte exact per-key table (`table_refute`, **~86.8–87.4%**) and exact causal Bayesian filter (`bayes_known_smoothed`, **~86.7–87.5%**) dominate at every load. Learned consolidation is strictly a mechanism for **fixed-dimension distributed associative fast weights** where discrete key tables do not apply.
 
-- `freeze` takes no `--pilot`. It writes `validation_manifest.json` beside `protocol.json`.
-- `run --stage` takes `tune`, `train`, `select`, `eval-rules`, `eval-learned` or `all` (the default); `--index` runs one unit of the stage. The stages run on CPU only.
-- `select` seals `selection.json` (the re-tuned rules R*(L), the load-blind rule, the learned choices and the checkpoint hashes) and only then writes `test_manifest.json`.
-- `select` refuses to seal a selection when `test_manifest.json` or any evaluation output exists.
-  It prints `selection_sha256`; the owner may timestamp this hash publicly before the `eval-rules` and `eval-learned` stages.
-- A training unit with a non-finite loss, gradient or validation score writes `failed.json` and is not retried; the amendment (sections 3.2 and 6.1) gives how the report treats it.
-- The H1 claim compares M with the best of the registered 860-configuration pool of nine hand-rule families, not with every possible in-memory rule.
-- `report` detects a 2.0.0 run from its `config.resolved.yaml`.
+![Orthogonal vs random key interaction](results/protocol-2.0.0/figures/fig3_orthogonal_keys.png)
 
-## Configurations
+---
 
-| config | purpose | evaluation split | budget cap |
-|---|---|---|---|
-| `configs/smoke.yaml` | fast CPU plumbing check of every stage | `pilot_eval` | 0.5 CPU core-hours |
-| `configs/pilot.yaml` | exploratory pilot, 2 seeds | `pilot_eval` | 3 GPU-hours or 6 CPU core-hours |
-| `configs/confirm.yaml` | confirmatory run, 5 seeds, needs `protocol.json` | `confirm_test` | 12 GPU-hours or 48 CPU core-hours |
-| `configs/confirm2.yaml` | protocol 2.0.0 confirmatory run, 8 seeds, 9 load environments | `v2_confirm_test` | 237 CPU core-hours |
+## Architecture Overview
 
-Environments are in `configs/environments.yaml` (ID, orthogonal keys, and six OOD shifts).
+For batch size $B$, value alphabet $V=16$, and unit-norm key dimension $d_k=64$:
 
-## Architecture
+- **Recurrent State** (`8,448` bytes/stream in `float32`):
+  - Fast associative bank $F \in \mathbb{R}^{B \times V \times d_k}$ updated via exact delta rule ($\alpha=1, \beta=1$) on every `OBSERVE(k, v)`.
+  - Slow associative bank $S \in \mathbb{R}^{B \times V \times d_k}$ updated selectively via learned consolidation gate $(g, a)$:
+    $$S' = S + g \left((1 - a)\,v + a\,\tilde{f}_{\text{old}} - S k\right) k^\top$$
+  - Bounded key-addressed evidence trace $E \in \mathbb{R}^{B \times 1 \times d_k}$ (allocated identically across matched-state comparators).
+- **Strict Causality & Information Firewall**:
+  - Neural models receive only public `(kind, key_vector, value)` tensors; private latent modes, durations, timestamps, and key IDs are structurally excluded at the collator and model boundary (enforced by runtime assertions and 400+ tests).
+  - Queries (`QUERY_CURRENT` reading $\tau F k$, `QUERY_STABLE` reading $\tau S k$, $\tau=8.0$) never mutate recurrent state.
 
 ```text
 sediment/
-  config.py           typed configuration, strict validation, canonical SHA-256
-  rng.py              deterministic seed derivation per split, environment and episode
-  data/               event schema, generator, diagnostic schedules, manifests
-  models/             delta primitive, evidence trace, gates, dual-bank memory, baselines, Bayesian filter
-  train.py            truncated BPTT, AdamW, checkpoints, resume, validation selection of best.pt
-  evaluate.py         single-pass evaluation of natural streams and of the paired-prefix,
-                      targeted and idle-gap suites; selection gate; failure records
-  metrics.py          exact numerators and denominators, strata, calibration, delay, leak checks
-  statistics.py       two-way paired bootstrap (seed x episode, 5,000 draws) and decision rules
-  pipeline.py         run directories, tuning, evaluation plan, `run` and `freeze`
-  protocol2/          protocol 2.0.0: configuration, design, decision rules, freeze, run stages, report
-  profile.py          measured throughput and memory; projected cost against the cap
-  report.py           integrity checks, H1 to H4 statistics, figures, report.md, summary.json
-  verify.py           checks behind `verify`
-  cli.py              command-line interface
+  config.py             typed configuration, schema validation, canonical SHA-256
+  rng.py                BLAKE2b deterministic seed derivation across disjoint split namespaces
+  data/                 event schema, streaming simulator, diagnostic suites, hashed manifests
+  models/               delta primitive, evidence trace, two-path & denoised gates, 9 rule families, exact Bayes filter
+  train.py              truncated BPTT & burn-in trainers, AdamW, batch-boundary resume
+  evaluate.py           single-pass prefix evaluation, diagnostic suites, sealed selection gate
+  metrics.py            float64 exact numerator/denominator accumulators, strata, delay censoring, leak checks
+  statistics.py         two-way paired bootstrap (seed × episode, 5,000 draws) & hypothesis evaluators
+  pipeline.py           orchestrated 1.x pipeline (`tune`, `train`, `select`, `eval`, `freeze`)
+  protocol2/            protocol 2.0.0 multi-load stages, 860-rule pool, verification & reporting
+  report.py             reconstructs tables, JSON summaries, and matplotlib figures strictly from raw artifacts
+  cli.py                unified CLI (`sediment` / `python -m sediment.cli`)
 ```
 
-Run directory (FINAL_PLAN.md 7.3):
+---
 
-```text
-artifacts/<run>/
-  config.resolved.yaml  manifest.json  metadata.json  protocol.json (confirm only)
-  selection.json  resources.json  failures.jsonl (only if a failure occurred)
-  baselines/tuning.json
-  models/<method>/<config>/seed_<seed>/{checkpoints/{initial,best,final}.pt, train_metrics.jsonl, validation_metrics.jsonl, .done}
-  eval_episode_metrics.jsonl  eval_stratum_metrics.jsonl  gate_summary.jsonl  eval_progress.jsonl
-  report/{report.md, summary.json, figures/fig1..fig8.png}
-```
+## Installation & Quickstart
 
-Every metric record carries the research.md 12 fields: schema version, run ID, method and config ID, seed, split, environment, episode ID, horizon, window bounds, stratum, metric name, numerator, denominator, value and stream hash.
-Targeted-suite delay records also carry censoring status, probe count, burst length, distractor count and branch.
-
-## Reproducibility
-
-- Every episode comes from a seed derived from the master seed, the split namespace, the environment and the episode index. Training, validation, evaluation, OOD and diagnostic splits never share a namespace or a derived seed.
-- `manifest.json` stores the SHA-256 of the public event bytes and of the private targets of every evaluated stream, and a platform fingerprint. `run` regenerates the streams and stops on any mismatch.
-- Every metric record stores the stream hash. `report` checks that every method saw identical streams and that the hashes match the manifest.
-- Deterministic baselines and the principal comparator are selected on validation only. `selection.json` is sealed before any test access. Protected splits (`confirm_test`, `confirm_ood_*`, `diagnostic_confirm`) need a sealed `protocol.json` and a linked `selection.json`.
-- `freeze` refuses a dirty git tree and records the commit, the research.md hash, the configuration hash, the confirm manifest hash, the platform fingerprint (including the CPU model), the thresholds, the statistics seed and the method roster. `run --protocol` checks all of them again.
-- `report` uses the frozen thresholds and bootstrap settings and checks the protocol against the current state. On any mismatch it marks the run as not confirmatory and names the mismatched fields.
-- Training on CPU is deterministic: two runs with the same seed and configuration give identical checkpoints and metrics (tested).
-- Run the manifest, freeze, confirmatory run and report on one platform with pinned package versions. Linear-algebra and RNG internals can differ across platforms.
-
-## Della
-
-The repository lives at `/scratch/gpfs/JORDANAT/caleb/sediment`.
-The Python environment is `/scratch/gpfs/JORDANAT/caleb/.conda/envs/continuum`.
+Requires Python `>= 3.11` (CPU-only supported for all tests and verification; no GPU required).
 
 ```bash
-scripts/della_sync.sh                 # rsync the repository, including .git, without artifacts
-scripts/della_sync.sh --with-pilot    # also sync artifacts/pilot (needed to freeze on Della from a local pilot)
-scripts/della_sync.sh --dry-run       # show what would be sent
+pip install -e '.[dev]'
+
+# Run analytical verification checks + smoke train/eval cycle
+python -m sediment.cli verify --config configs/smoke.yaml
+
+# Run full unit, causality, gradcheck, Bayesian brute-force & e2e test suite
+pytest -q
 ```
 
-On Della, submit any CLI command through the Slurm wrapper.
-It puts the repository on `PYTHONPATH` and runs `python -m sediment.cli` with the given arguments; it installs nothing.
+### Reproducing Runs via CLI
 
 ```bash
-sbatch scripts/della_run.slurm profile --config configs/pilot.yaml --device cpu --threads 1
-sbatch scripts/della_run.slurm run --config configs/pilot.yaml --out artifacts/pilot --device cpu --threads 1
-sbatch --gres=gpu:1 --constraint=a100 scripts/della_run.slurm run --config configs/pilot.yaml --out artifacts/pilot --device cuda
+# Smoke / Pilot / Protocol 1.1.0 workflow
+python -m sediment.cli profile  --config configs/pilot.yaml --device cpu --threads 1
+python -m sediment.cli run      --config configs/pilot.yaml --out artifacts/pilot --device cpu --threads 1
+python -m sediment.cli report   --input artifacts/pilot --out artifacts/pilot/report
+
+# Protocol 1.1.0 confirmatory workflow (tag: protocol-1.1.0)
+python -m sediment.cli freeze   --config configs/confirm.yaml --pilot artifacts/pilot-1.1.0 --out artifacts/confirm/protocol.json
+python -m sediment.cli run      --config configs/confirm.yaml --protocol artifacts/confirm/protocol.json --out artifacts/confirm --threads 1
+python -m sediment.cli report   --input artifacts/confirm --out artifacts/confirm/report
+
+# Protocol 2.0.0 confirmatory workflow (tag: protocol-2.0.0)
+python -m sediment.cli freeze   --config configs/confirm2.yaml --out artifacts/confirm2/protocol.json --threads 1
+python -m sediment.cli run      --config configs/confirm2.yaml --protocol artifacts/confirm2/protocol.json --out artifacts/confirm2 --stage all --threads 1
+python -m sediment.cli report   --input artifacts/confirm2 --out artifacts/confirm2_report
 ```
 
-The default job is a CPU job with `--constraint=icelake`, 1 CPU, 32 GB and 8 hours.
-For a GPU job, request the GPU and do not name a partition: Della rejects an explicit `gpu` or `gputest` partition and picks it from the request.
-Use `--constraint=genoa` for the other CPU node type, but keep one constraint for the manifest, freeze, confirmatory run and report.
-`run` resumes after a time limit; submit the same command again.
-
-Protocol 2.0.0 runs on `genoa` with one CPU per unit.
-`scripts/della_confirm2_submit.sh` submits freeze, tune, train, select, eval-rules, eval-learned and report as one chain (`afterok`) of `scripts/della_confirm2.slurm` jobs.
-Run it only on the registered, committed commit with a clean tree.
-
-## Scope and limitations
-
-- This is a controlled study of online adaptation in recurrent fast weights on synthetic streams. It is not continual pretraining of a foundation model, lifelong retention of arbitrary knowledge, or learning across independent sessions.
-- Limitations (research.md 12): synthetic supervision and explicit current/stable query types; fixed key/value representations; known stationary training hazards; approximate associative interference; bounded evidence trace; truncated BPTT; no empirical validation on natural-language foundation models or full-weight continual learning.
-- A two-memory architecture with delta-rule writes is not a new contribution. The study characterizes when learned consolidation helps.
-- H1 is the single primary hypothesis test. H2 to H4 and the OOD conditions are secondary. A well-verified null result is a valid outcome.
-- The pilot is exploratory. Only a run with a frozen protocol on `confirm_test` is confirmatory.
+### Reproducibility & Anti-Leakage Guarantees
+- **Cryptographic pre-test sealing**: `freeze` refuses dirty git trees and locks commit SHA, `research.md` SHA-256, amendment SHA-256, config hash, validation manifest hash, and platform fingerprint. In Protocol 2.0.0, `select` seals `selection.json` (locking all 860-pool rule selections $R^*(L)$ and trained checkpoint hashes) *before* `test_manifest.json` or any test stream is generated.
+- **Independent verification**: `report` never runs a model; it recomputes all validation rankings from raw tune/train logs, verifies every episode's public-stream and target SHA-256 hashes across all methods, checks protocol invariants, and renders figures strictly from verified JSONL records.
